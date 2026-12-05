@@ -2,9 +2,9 @@
   "name": "task-manager-gushuaitao",
   "version": "1.0.0",
   "description": "智能任务管理系统 - Node.js + Express + Supabase",
-  "main": "server.js",
+  "main": "main.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node main.js"
   },
   "keywords": [
     "nodejs",
