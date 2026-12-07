@@ -17,26 +17,37 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 // ------------------------------------------------------------
-// Supabase 配置（沿用原有硬编码值，环境变量优先级更高）
+// Supabase 配置（P0 安全修复：不再硬编码任何 key）
+//   · SUPABASE_SERVICE_ROLE_KEY —— 仅服务端使用，可绕过 RLS。
+//       只允许放在 Vercel 环境变量或本地 .env，禁止进入前端/仓库/响应。
+//   · SUPABASE_ANON_KEY —— 过渡兜底。RLS 收紧后 anon 对业务表已无任何权限，
+//       仅配 anon 时读写会被数据库拒绝（启动日志会明确提示）。
+//   · SUPABASE_URL 不是密钥，保留默认值仅为兼容未配置该变量的旧部署。
 // ------------------------------------------------------------
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://kjbykpzbgypwnactmnos.supabase.co';
-const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'sb_publishable_tDjMLtzqakxonusEJECDTA_kVNPPg41';
+const SUPABASE_URL = (process.env.SUPABASE_URL || 'https://kjbykpzbgypwnactmnos.supabase.co').trim();
+const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const SUPABASE_ANON_KEY = (process.env.SUPABASE_ANON_KEY || '').trim();
 
-const CONFIGURED =
-  /^https?:\/\//i.test(SUPABASE_URL) && !SUPABASE_ANON_KEY.includes('在这里粘贴');
+const DB_KEY = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+const DB_KEY_SOURCE = SUPABASE_SERVICE_ROLE_KEY ? 'service_role'
+  : (SUPABASE_ANON_KEY ? 'anon' : 'none');
+
+const CONFIGURED = /^https?:\/\//i.test(SUPABASE_URL) && !!DB_KEY;
 
 const supabase = createClient(
   CONFIGURED ? SUPABASE_URL : 'https://placeholder.supabase.co',
-  CONFIGURED ? SUPABASE_ANON_KEY : 'placeholder-anon-key'
+  CONFIGURED ? DB_KEY : 'placeholder-key'
 );
 
 // ------------------------------------------------------------
 // AI 配置（可选，不配也能用其它功能）
+//   P0 安全修复：删除硬编码兜底密钥，只从环境变量读取。
+//   不打印、不返回密钥本身，仅返回「是否已配置」。
 // ------------------------------------------------------------
 const AI_API_KEY = (
   process.env.AI_API_KEY ||
   process.env.DEEPSEEK_API_KEY ||
-  'sk-050cf2e99c694444ba800af662969677'
+  ''
 ).trim();
 const AI_API_BASE = (process.env.AI_API_BASE || 'https://api.deepseek.com').trim().replace(/\/+$/, '');
 const AI_MODEL = (process.env.AI_MODEL || process.env.DEEPSEEK_MODEL || 'deepseek-chat').trim();
@@ -53,7 +64,7 @@ app.use('/api', (req, res, next) => {
   res.status(503).json({
     success: false,
     code: 'NO_DB',
-    message: '尚未配置 Supabase，请设置 SUPABASE_URL 与 SUPABASE_ANON_KEY 环境变量'
+    message: '尚未配置数据库，请设置 SUPABASE_URL 与 SUPABASE_SERVICE_ROLE_KEY 环境变量（仅服务端）'
   });
 });
 
@@ -1005,7 +1016,13 @@ app.get('/api/meta', wrap(async (req, res) => {
 }));
 
 app.get('/api/health', async (req, res) => {
-  const base = { ok: true, version: '3.0', configured: CONFIGURED, ai: AI_READY };
+  const base = {
+    ok: true,
+    version: '3.0',
+    configured: CONFIGURED,
+    ai: AI_READY,
+    db: { keySource: DB_KEY_SOURCE }  // 仅标识凭据来源，绝不返回密钥内容
+  };
   if (!CONFIGURED) return res.json({ ...base, database: { reachable: false } });
 
   try {
@@ -1040,7 +1057,7 @@ app.get('/api/diag', async (req, res) => {
   const result = { url: SUPABASE_URL, steps: [] };
   try {
     const r = await fetch(`${SUPABASE_URL}/rest/v1/`, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` }
+      headers: { apikey: DB_KEY, Authorization: `Bearer ${DB_KEY}` }
     });
     result.steps.push({ step: 'fetch /rest/v1/', http: r.status });
   } catch (e) {
@@ -1079,8 +1096,14 @@ if (require.main === module) {
   app.listen(PORT, '0.0.0.0', async () => {
     console.log(`✅ 智能任务管理系统 V3.0 已启动：http://localhost:${PORT}`);
     if (!CONFIGURED) {
-      console.log('⚠️  未配置 Supabase，接口会返回 503');
+      console.log('⚠️  未配置 Supabase，接口会返回 503（需要 SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY）');
     } else {
+      if (DB_KEY_SOURCE === 'anon') {
+        console.log('⚠️  当前仅配置了 SUPABASE_ANON_KEY：RLS 收紧后 anon 对业务表无权限，数据库操作会被拒绝');
+        console.log('    请在环境变量中配置 SUPABASE_SERVICE_ROLE_KEY（仅服务端，勿提交到仓库）');
+      } else {
+        console.log('🔑 数据库凭据来源：service_role（仅服务端环境变量）');
+      }
       const caps = await detectCapabilities(true);
       console.log('🔗 Supabase 已连接');
       console.log(caps.v3 ? '✅ 检测到 V3 迁移已完成' : '⚠️  尚未执行 V3 迁移（supabase/migration-v3.sql），新功能将自动降级');

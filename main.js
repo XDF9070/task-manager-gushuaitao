@@ -18,14 +18,39 @@ const crypto = require('crypto');
 
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', true);
+app.set('trust proxy', resolveTrustProxy());
 app.use(express.json({ limit: '4mb' }));
 
 // ------------------------------------------------------------
 // 配置
 // ------------------------------------------------------------
+function resolveTrustProxy() {
+  // 可信代理跳数，直接决定 req.ip 取的是「真实客户端」还是「客户端自己填的值」。
+  //   · 显式设置 TRUST_PROXY 时以其为准：数字 = 跳数；false = 完全不信任；其余交给 Express（如 loopback）
+  //   · 未设置时：Vercel / 云函数（有反向代理）按 1 跳信任；本地直连一律不信任
+  // 注意：绝不能用 true（信任任意来源），否则任何人都能伪造 X-Forwarded-For 绕过限流。
+  const raw = (process.env.TRUST_PROXY || '').trim();
+  if (raw) {
+    if (/^\d+$/.test(raw)) return Number(raw);
+    if (raw === 'false' || raw === '0') return false;
+    return raw;
+  }
+  return process.env.VERCEL ? 1 : false;
+}
+
+const TRUST_PROXY = resolveTrustProxy();
+
 const SITE_PASSWORD = (process.env.SITE_PASSWORD || '').trim();
 const AUTH_ENABLED = SITE_PASSWORD.length > 0;
+
+// P0 安全：生产环境未设置密码时不允许「裸奔」。
+// 之前只要忘了配 SITE_PASSWORD，整站（含接口）对所有人开放。
+// 如确实要公开无密码实例，显式设置 ALLOW_PUBLIC_SITE=1。
+const IS_PRODUCTION = process.env.VERCEL_ENV === 'production'
+  || (process.env.NODE_ENV === 'production' && !process.env.VERCEL);
+const AUTH_REQUIRED_BUT_MISSING = IS_PRODUCTION
+  && !AUTH_ENABLED
+  && process.env.ALLOW_PUBLIC_SITE !== '1';
 
 // 签名密钥：优先 SESSION_SECRET；否则由密码派生（换密码 = 旧登录态全部失效）
 const SESSION_SECRET = (process.env.SESSION_SECRET || crypto
@@ -44,8 +69,13 @@ const LOGIN_BLOCK_MS = (Number(process.env.LOGIN_BLOCK_MIN) || 15) * 60000;
 const loginBuckets = new Map();
 
 function clientKey(req) {
-  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return fwd || req.ip || 'unknown';
+  // P0 安全修复：只使用 Express 依据 trust proxy 解析出的地址（req.ip），
+  // 不再直接读 X-Forwarded-For —— 那个头客户端可以随意填写。
+  // trust proxy = 0 时 Express 直接取 socket 地址，伪造的 XFF 完全无效；
+  // trust proxy = 1（Vercel）时 Express 取 XFF 最右侧由平台写入的真实地址，
+  // 客户端自己塞在左侧的假地址会被丢弃。
+  const ip = req.ip || (req.socket && req.socket.remoteAddress) || '';
+  return String(ip).replace(/^::ffff:/, '').trim() || 'unknown';
 }
 
 function bucketOf(key) {
@@ -143,6 +173,8 @@ function parseCookies(req) {
 
 function isHttps(req) {
   if (req.secure) return true;
+  // 只有在明确配置了可信代理时，才参考平台注入的协议头。
+  if (TRUST_PROXY === false) return false;
   return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
 }
 
@@ -167,6 +199,24 @@ function clearSessionCookie(req, res) {
   const parts = [`${COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
   if (isHttps(req)) parts.push('Secure');
   res.append('Set-Cookie', parts.join('; '));
+}
+
+// ------------------------------------------------------------
+// P0 安全：生产环境未配置 SITE_PASSWORD 时「拒绝服务」而非「无密码开放」
+//   这个中间件注册在所有业务路由之前，命中后直接终止请求。
+// ------------------------------------------------------------
+if (AUTH_REQUIRED_BUT_MISSING) {
+  app.use((req, res) => {
+    if (req.path.startsWith('/api/')) {
+      return res.status(503).json({
+        success: false,
+        code: 'AUTH_NOT_CONFIGURED',
+        message: '服务端未配置 SITE_PASSWORD，已按安全策略拒绝服务'
+      });
+    }
+    res.status(503).type('text/plain; charset=utf-8')
+      .send('服务端未配置 SITE_PASSWORD，已按安全策略拒绝服务。请联系管理员配置后重新部署。');
+  });
 }
 
 // ------------------------------------------------------------
@@ -275,9 +325,14 @@ const PORT = process.env.PORT || 3000;
 if (require.main === module) {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`✅ 任务管理系统已启动：http://localhost:${PORT}`);
-    console.log(AUTH_ENABLED
-      ? `🔒 已启用统一密码登录（有效期 ${Math.round(SESSION_TTL_MS / 3600000)} 小时）`
-      : '🔓 未设置 SITE_PASSWORD，站点当前没有密码保护');
+    console.log(`🔧 trust proxy = ${JSON.stringify(TRUST_PROXY)}（限流取 IP 依据，false 表示不信任任何 X-Forwarded-For）`);
+    if (AUTH_REQUIRED_BUT_MISSING) {
+      console.log('⛔ 生产环境未配置 SITE_PASSWORD：已拒绝服务（设置密码后重新部署）');
+    } else {
+      console.log(AUTH_ENABLED
+        ? `🔒 已启用统一密码登录（有效期 ${Math.round(SESSION_TTL_MS / 3600000)} 小时）`
+        : '🔓 未设置 SITE_PASSWORD，当前为开发环境，站点没有密码保护');
+    }
   });
 }
 

@@ -5,7 +5,7 @@
    ============================================================ */
 const BASE = (process.argv[2] || 'http://127.0.0.1:3100').replace(/\/$/, '');
 const SUP = process.env.SUPABASE_URL || 'https://kjbykpzbgypwnactmnos.supabase.co';
-const KEY = process.env.SUPABASE_KEY || 'sb_publishable_tDjMLtzqakxonusEJECDTA_kVNPPg41';
+const KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '');
 
 let pass = 0, fail = 0;
 const failures = [];

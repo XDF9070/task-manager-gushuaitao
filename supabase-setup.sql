@@ -24,32 +24,21 @@ create index if not exists tasks_priority_idx   on public.tasks (priority);
 -- ---------- 3. 开启行级安全（RLS）----------
 alter table public.tasks enable row level security;
 
--- ---------- 4. 允许匿名读写（课堂项目用，生产环境请收紧）----------
+-- ---------- 4. 权限策略（P0 安全修复：不再给 anon 开任何权限）----------
+-- 旧版本这里给 anon 建了 select/insert/update/delete 四条 using(true) 策略，
+-- 等于把数据库直接暴露给任何拿到 anon key 的人（anon key 本就是公开的）。
+-- 现在改为：只允许后端用服务端专属的 SUPABASE_SERVICE_ROLE_KEY 访问，
+-- service_role 绕过 RLS，因此这里无需为它建策略。
 drop policy if exists "allow anon read"   on public.tasks;
 drop policy if exists "allow anon insert" on public.tasks;
 drop policy if exists "allow anon update" on public.tasks;
 drop policy if exists "allow anon delete" on public.tasks;
 
-create policy "allow anon read"
-  on public.tasks for select
-  to anon
-  using (true);
+revoke all on public.tasks from anon;
+revoke all on all sequences in schema public from anon;
 
-create policy "allow anon insert"
-  on public.tasks for insert
-  to anon
-  with check (true);
-
-create policy "allow anon update"
-  on public.tasks for update
-  to anon
-  using (true)
-  with check (true);
-
-create policy "allow anon delete"
-  on public.tasks for delete
-  to anon
-  using (true);
+-- 说明：执行后 RLS 保持开启且无 anon 策略，匿名 REST 调用将拿不到任何数据，
+-- 也无法新增/修改/删除。进一步收紧（其余 4 张表）请执行 supabase/security-p0.sql。
 
 -- ---------- 5. 插入两条示例数据（可选，方便一眼看到效果）----------
 insert into public.tasks (title, priority, completed) values

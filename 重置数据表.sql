@@ -3,8 +3,9 @@
 -- 用途：如果之前的表字段名不对（比如用了 is_complete），
 --       执行本脚本彻底重建，确保字段与代码完全匹配。
 --
--- ⚠️ 注意：会删除 tasks 表里所有已有数据！
---    （课堂项目无所谓，重新添加即可）
+-- ⚠️⚠️ 危险脚本：会删除 tasks 表及其中所有任务数据（不可恢复）
+--   仅在「表结构完全不对、且数据可丢弃」时使用，日常禁止执行。
+--   如果只是要收紧权限，请执行 supabase/security-p0.sql，不要跑本脚本。
 --
 -- 使用方法：Supabase → SQL Editor → New query → 全部粘贴 → Run
 -- ============================================================
@@ -29,18 +30,11 @@ create index tasks_priority_idx   on public.tasks (priority);
 -- ---------- 4. 开启行级安全 ----------
 alter table public.tasks enable row level security;
 
--- ---------- 5. 允许匿名读写（课堂项目）----------
-create policy "allow anon read"
-  on public.tasks for select to anon using (true);
-
-create policy "allow anon insert"
-  on public.tasks for insert to anon with check (true);
-
-create policy "allow anon update"
-  on public.tasks for update to anon using (true) with check (true);
-
-create policy "allow anon delete"
-  on public.tasks for delete to anon using (true);
+-- ---------- 5. 权限策略（P0 安全修复：不再给 anon 开权限）----------
+-- 旧版本这里为 anon 建了 4 条 using(true) 策略，会让任何持有 anon key 的人
+-- 直接读写整张表。现改为只允许后端用 service_role（服务端环境变量）访问。
+revoke all on public.tasks from anon;
+revoke all on all sequences in schema public from anon;
 
 -- ---------- 6. 示例数据 ----------
 insert into public.tasks (title, priority, completed) values

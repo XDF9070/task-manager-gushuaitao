@@ -6,8 +6,18 @@
 
 const { createClient } = require('@supabase/supabase-js');
 
-const SUPABASE_URL = 'https://kjbykpzbgypwnactmnos.supabase.co';
-const SUPABASE_ANON_KEY = 'sb_publishable_tDjMLtzqakxonusEJECDTA_kVNPPg41';
+// P0 安全：脚本里不再保留任何明文 key，一律从环境变量读取
+//   SUPABASE_SERVICE_ROLE_KEY（推荐，绕过 RLS，仅在本机临时设置，切勿提交）
+//   SUPABASE_ANON_KEY（RLS 收紧后 anon 已无业务表权限，只能用来验证「被拒绝」）
+const SUPABASE_URL = (process.env.SUPABASE_URL || 'https://kjbykpzbgypwnactmnos.supabase.co').trim();
+const SUPABASE_ANON_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+
+if (!SUPABASE_ANON_KEY) {
+  console.error('\n❌ 未提供数据库凭据，脚本已停止。');
+  console.error('   请先在终端里临时设置环境变量 SUPABASE_SERVICE_ROLE_KEY（只放本机，不要写进代码或提交仓库），');
+  console.error('   然后重新执行 node 自检.js。\n');
+  process.exit(1);
+}
 
 const ok = (m) => console.log('  ✅ ' + m);
 const bad = (m) => console.log('  ❌ ' + m);
@@ -69,7 +79,7 @@ async function main() {
   } catch (e) {
     bad('读取失败：' + e.message);
     console.log('\n  👉 如果报错含 "row-level security" 或 "permission denied"，');
-    console.log('     说明 RLS 策略没建。重新执行 supabase-setup.sql 的第 3、4 段。\n');
+    console.log('     若用的是 anon key，这是预期结果：RLS 收紧后 anon 已无读取权限，应改用 service_role key。\n');
     process.exit(1);
   }
 
@@ -86,7 +96,7 @@ async function main() {
     ok('写入成功，新任务 id = ' + testId);
   } catch (e) {
     bad('写入失败：' + e.message);
-    console.log('\n  👉 说明 insert 策略没建。重新执行 supabase-setup.sql 的第 4 段。\n');
+    console.log('\n  👉 若用的是 anon key，这是预期结果：anon 已无法写入，应改用 service_role key。\n');
     process.exit(1);
   }
 

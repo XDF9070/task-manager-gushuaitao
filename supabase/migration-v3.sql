@@ -188,7 +188,10 @@ on conflict (name) do nothing;
 
 
 -- ============================================================
--- 六、新表的访问策略（与 tasks 表保持一致的课堂项目风格）
+-- 六、新表的访问策略（P0 安全修复：不再向 anon 开放）
+--   旧版本这里给 anon 建了 for all using(true) 策略，等于把 4 张新表
+--   也暴露给任何持有 anon key 的人。现改为只允许后端 service_role 访问：
+--   service_role 绕过 RLS，因此不需要（也不应该）为它建策略。
 -- ============================================================
 
 alter table public.subtasks          enable row level security;
@@ -197,20 +200,14 @@ alter table public.task_events       enable row level security;
 alter table public.categories        enable row level security;
 
 drop policy if exists "allow anon all" on public.subtasks;
-create policy "allow anon all" on public.subtasks
-  for all to anon using (true) with check (true);
-
 drop policy if exists "allow anon all" on public.pomodoro_sessions;
-create policy "allow anon all" on public.pomodoro_sessions
-  for all to anon using (true) with check (true);
-
 drop policy if exists "allow anon all" on public.task_events;
-create policy "allow anon all" on public.task_events
-  for all to anon using (true) with check (true);
-
 drop policy if exists "allow anon all" on public.categories;
-create policy "allow anon all" on public.categories
-  for all to anon using (true) with check (true);
+
+revoke all on public.subtasks          from anon;
+revoke all on public.pomodoro_sessions from anon;
+revoke all on public.task_events       from anon;
+revoke all on public.categories        from anon;
 
 
 -- ============================================================

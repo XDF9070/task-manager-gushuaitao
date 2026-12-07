@@ -88,16 +88,28 @@ npm start
 推送到 GitHub（`XDF9070/task-manager-gushuaitao`）后，Vercel 会自动构建部署；
 也可在 Vercel → Add New → Project → Import 该仓库，Framework 选 **Other**。
 
-> 💡 更规范的做法：不把密钥写进代码，在 Vercel 的 **Environment Variables**
-> 里添加 `SUPABASE_URL` 和 `SUPABASE_ANON_KEY`。代码已支持，有环境变量时优先读环境变量。
+> 💡 必读（P0 安全）：密钥一律走环境变量，代码里不保留任何明文 key。
+> Vercel → **Environment Variables** 需要配置：
+>
+> | 变量 | 必填 | 说明 |
+> |---|---|---|
+> | `SUPABASE_URL` | ✅ | Supabase 项目地址 |
+> | `SUPABASE_SERVICE_ROLE_KEY` | ✅ | **仅服务端**，可绕过 RLS；绝不可出现在前端、仓库、响应里 |
+> | `SUPABASE_ANON_KEY` | ⚠️ 过渡 | RLS 收紧后 anon 对业务表无任何权限，只配它会导致数据库读写被拒 |
+> | `SITE_PASSWORD` | ✅ 生产必填 | 未配置时生产环境会直接 503 拒绝服务（fail-closed） |
+> | `AI_API_KEY` / `DEEPSEEK_API_KEY` | 可选 | 不配则 `/api/ai/chat` 返回 503 `NO_AI_KEY`，其它功能不受影响 |
+> | `TRUST_PROXY` | 可选 | 可信代理跳数；Vercel 默认按 1 跳，本地默认 0（完全忽略 X-Forwarded-For） |
+>
+> 还需在 Supabase SQL Editor 执行一次 `supabase/security-p0.sql` 收紧 anon 权限。
 
 ## 常见问题
 
 | 现象 | 原因 & 解决 |
 |---|---|
-| 页面能打开但列表一直"加载失败" | Supabase 密钥没填 / 填错，检查 `server.js` 的 `SUPABASE_ANON_KEY` |
-| 报错含 `row-level security` | RLS 策略没建，重新执行 `supabase-setup.sql` 第 3、4 段 |
+| 页面能打开但列表一直"加载失败" | 数据库凭据没配 / 配错；确认 Vercel 上 `SUPABASE_SERVICE_ROLE_KEY` 已设置并重新部署 |
+| 报错含 `row-level security` / `permission denied` | 后端用的是 anon key。改配 `SUPABASE_SERVICE_ROLE_KEY`（service_role 绕过 RLS） |
 | 报错含 `relation "tasks" does not exist` | 表没建，执行 `supabase-setup.sql` 第 1 段 |
+| 部署后全站 503，提示未配置 SITE_PASSWORD | 生产环境未设密码时的保护机制，配置 `SITE_PASSWORD` 后重新部署 |
 | 顶部提示"分类功能待启用" | 还没执行 `migration-v2.sql`，复制页面上的 SQL 到 Supabase SQL Editor 跑一次 |
 | 老任务都显示"未分类" | 迁移不会猜分类。在「分类管理」里选「按标题智能识别」再点「一键归类」，识别不出的会保持原样 |
 
@@ -164,11 +176,12 @@ POST   /api/import                  导入备份（merge 判重）
 
 ### AI 助手配置
 
-后端默认使用 DeepSeek（`deepseek-chat`），开箱即用。要换密钥或模型，在 Vercel
-环境变量里设置 `AI_API_KEY`（或 `DEEPSEEK_API_KEY`）、`AI_MODEL`、`AI_API_BASE`
-即可，环境变量优先级高于代码里的默认值，前端无需改动。
+后端默认使用 DeepSeek（`deepseek-chat`）。**代码里不再有任何默认密钥**，
+必须在 Vercel 环境变量里设置 `AI_API_KEY`（或 `DEEPSEEK_API_KEY`），
+可选 `AI_MODEL`、`AI_API_BASE`。未配置时 `/api/ai/status` 返回
+`configured: false`，`/api/ai/chat` 返回 503 `NO_AI_KEY`，其它功能不受影响。
 
-> 注意：默认密钥写在仓库里，仓库保持私有；若日后公开或转交他人，请先更换密钥。
+> 注意：密钥只放环境变量，不要写进代码、不要贴到聊天/截图、不要提交到仓库。
 
 ### 时区说明
 
