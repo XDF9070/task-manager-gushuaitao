@@ -1,0 +1,12 @@
+node_modules
+.git
+.vercel
+*.md
+scripts
+supabase
+自检.js
+拓展练习*.sql
+重置数据表.sql
+supabase-setup.sql
+README.md
+.env*
