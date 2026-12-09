@@ -106,8 +106,14 @@
       endsAt: null,       // 运行中：结束时间戳（毫秒）
       remainMs: 25 * 60 * 1000, // 暂停中：剩余毫秒
       sessionId: null,
-      completing: false
-    }
+      completing: false,
+      ticks: 0
+    },
+    // 存储健康度（用于把“刷新即丢”从静默失败变成可诊断提示）
+    pomStoreWarned: false,
+    pomStoreDead: false,
+    pomStorageCleared: false,
+    pomNavType: null
   };
 
   // ============================================================
@@ -1239,10 +1245,14 @@
   // 专注中心（番茄钟）
   // ============================================================
   function pomDurations() {
+    // 读时长设置也可能被存储限制波及，失败就用默认值，绝不抛错打断启动
+    const num = (key, def) => {
+      try { return Number(localStorage.getItem(key)) || def; } catch (_) { return def; }
+    };
     return {
-      focus: (Number(localStorage.getItem(LS.pomFocus)) || 25) * 60,
-      short: (Number(localStorage.getItem(LS.pomShort)) || 5) * 60,
-      long: (Number(localStorage.getItem(LS.pomLong)) || 15) * 60
+      focus: num(LS.pomFocus, 25) * 60,
+      short: num(LS.pomShort, 5) * 60,
+      long: num(LS.pomLong, 15) * 60
     };
   }
 
@@ -1266,30 +1276,106 @@
     updateMiniPom();
   }
 
-  /* ---------- 计时状态持久化（刷新后可恢复） ---------- */
+  /* ---------- 计时状态持久化（刷新后可恢复） ----------
+     这一层必须“不可静默失败”：
+       · 浏览器禁用/限制存储时，单靠 localStorage 会静默丢失，界面就退回 25:00
+       · 因此同时写 sessionStorage，读时任一命中即可恢复
+       · 写完立即回读校验，失败才提示用户，不再假装成功
+  ------------------------------------------------------ */
+  const POM_PROBE = 'tm_pom_probe';        // 存储可用性探针（判断刷新后存储是否被清空）
+  const POM_GUARD = 'tm_pom_logged_';      // 同一 sessionId 只记一次的幂等标记
+
+  function storeSet(key, val) {
+    let ok = false;
+    try { localStorage.setItem(key, val); ok = localStorage.getItem(key) === val; } catch (_) {}
+    // 双写：某些环境（无痕/受限 WebView）只允许其一存活
+    try { sessionStorage.setItem(key, val); } catch (_) {}
+    return ok;
+  }
+
+  function storeGet(key) {
+    try { const v = localStorage.getItem(key); if (v !== null) return v; } catch (_) {}
+    try { return sessionStorage.getItem(key); } catch (_) { return null; }
+    return null;
+  }
+
+  function storeDel(key) {
+    try { localStorage.removeItem(key); } catch (_) {}
+    try { sessionStorage.removeItem(key); } catch (_) {}
+  }
+
+  function pomStorageBroken() {
+    return !!(state.pomStoreDead || state.pomStorageCleared);
+  }
+
+  function pomNotifyStorageBroken() {
+    if (state.pomStoreWarned) return;
+    state.pomStoreWarned = true;
+    // 延后一点，避免被初始化末尾的其它提示盖掉；同时在番茄钟页留一条常驻说明
+    setTimeout(() => toast('此浏览器刷新后会清空本地存储，计时无法恢复（常见于无痕模式）', 'warn'), 1500);
+  }
+
+  /* 刷新后存储是否被清空：上一次加载留下的探针还在吗 */
+  function pomProbeStorage() {
+    let prev = null;
+    try { prev = localStorage.getItem(POM_PROBE) || sessionStorage.getItem(POM_PROBE); } catch (_) {}
+    if (!prev && !state.pomStoreDead) {
+      // 记录刷新类型：reload 时探针缺失 = 存储跨刷新被清掉
+      try {
+        const nav = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+        state.pomNavType = nav ? nav.type : 'navigate';
+      } catch (_) { state.pomNavType = 'unknown'; }
+      if (state.pomNavType === 'reload') state.pomStorageCleared = true;
+    }
+    storeSet(POM_PROBE, String(Date.now()));
+  }
+
+  /* 诊断：控制台执行 __pomDiag()，或在地址后加 ?pomdiag=1 直接看提示 */
+  window.__pomDiag = () => {
+    const p = state.pom;
+    let probeL = null, probeS = null;
+    try { probeL = localStorage.getItem(POM_PROBE); } catch (_) {}
+    try { probeS = sessionStorage.getItem(POM_PROBE); } catch (_) {}
+    return {
+      storageClearedOnReload: state.pomStorageCleared,
+      navType: state.pomNavType,
+      probeLocal: !!probeL,
+      probeSession: !!probeS,
+      raw: storeGet(LS.pomState),
+      running: !!p.running,
+      remainsMs: p.running && p.endsAt ? Math.max(0, p.endsAt - Date.now()) : p.remainMs,
+      endsAt: p.endsAt,
+      now: Date.now(),
+      sessionId: p.sessionId
+    };
+  };
+
   function pomSave() {
     const p = state.pom;
-    try {
-      // 从未开始过、且没暂停过，就不写存储，避免刷新后冒出个“已暂停”
-      if (!p.sessionId && !p.running) {
-        localStorage.removeItem(LS.pomState);
-        return;
-      }
-      const remainMs = p.running && p.endsAt ? Math.max(0, p.endsAt - Date.now()) : p.remainMs;
-      localStorage.setItem(LS.pomState, JSON.stringify({
-        mode: p.mode,
-        running: !!p.running,
-        endsAt: p.endsAt || null,
-        remainMs: remainMs,
-        totalMs: p.totalSeconds * 1000,
-        sessionId: p.sessionId || null,
-        savedAt: Date.now()
-      }));
-    } catch (_) {}
+    // 从未开始过、且没暂停过，就不写存储，避免刷新后冒出个“已暂停”
+    if (!p.sessionId && !p.running) {
+      storeDel(LS.pomState);
+      return;
+    }
+    // 运行中：把“此刻真实剩余”同步进状态，这样即使只剩 remainMs 也能恢复到正确位置
+    const remainMs = p.running && p.endsAt ? Math.max(0, p.endsAt - Date.now()) : Math.max(0, p.remainMs);
+    if (p.running) p.remainMs = remainMs;
+
+    const ok = storeSet(LS.pomState, JSON.stringify({
+      v: 2,
+      mode: p.mode,
+      running: !!p.running,
+      endsAt: p.endsAt || null,
+      remainMs: remainMs,
+      totalMs: (p.totalSeconds || 0) * 1000,
+      sessionId: p.sessionId || null,
+      savedAt: Date.now()
+    }));
+    if (!ok) { state.pomStoreDead = true; pomNotifyStorageBroken(); }
   }
 
   function pomClearSaved() {
-    try { localStorage.removeItem(LS.pomState); } catch (_) {}
+    storeDel(LS.pomState);
   }
 
   /* 剩余毫秒：运行中按结束时间戳算，暂停时用保存的剩余量 */
@@ -1310,7 +1396,11 @@
     if (!p.running) return;
     const remain = pomRemainMs();
     p.seconds = Math.ceil(remain / 1000);
+    p.remainMs = Math.max(0, remain);
     updatePomDisplay();
+    // 兜底续存：每 5 秒把最新剩余量落一次，避免“只在开始时写过一次”
+    p.ticks = (p.ticks || 0) + 1;
+    if (p.ticks % 10 === 0) pomSave();
     if (remain <= 0) pomComplete();
   }
 
@@ -1334,11 +1424,9 @@
     // 同一 sessionId 只允许写一条专注记录（刷新/多标签页也不会重复累计）
     let alreadyLogged = false;
     if (sid) {
-      const guardKey = `tm_pom_logged_${sid}`;
-      try {
-        alreadyLogged = localStorage.getItem(guardKey) === '1';
-        if (!alreadyLogged) localStorage.setItem(guardKey, '1');
-      } catch (_) {}
+      const guardKey = POM_GUARD + sid;
+      alreadyLogged = storeGet(guardKey) === '1';
+      if (!alreadyLogged) storeSet(guardKey, '1');
     }
 
     p.sessionId = null;
@@ -1378,6 +1466,7 @@
 
     p.endsAt = Date.now() + p.remainMs;
     p.running = true;
+    p.ticks = 0;
     p.seconds = Math.ceil(p.remainMs / 1000);
     pomStartInterval();
     pomSave();
@@ -1419,45 +1508,77 @@
   function pomRestore() {
     const p = state.pom;
     const d = pomDurations();
+    pomProbeStorage();
+
+    // 结构不合法/被截断的存档要丢掉，否则会一直被当成“没有存档”静默回落到满时长
     let saved = null;
-    try { saved = JSON.parse(localStorage.getItem(LS.pomState) || 'null'); } catch (_) { saved = null; }
+    const raw = storeGet(LS.pomState);
+    if (raw) {
+      try { saved = JSON.parse(raw); } catch (_) { saved = null; }
+      if (!saved || typeof saved !== 'object' || !saved.mode) {
+        storeDel(LS.pomState);
+        saved = null;
+      }
+    }
 
     if (!saved || !d[saved.mode]) {
       p.mode = 'focus';
+      p.running = false;
+      p.endsAt = null;
+      p.sessionId = null;
       p.totalSeconds = d.focus;
       p.remainMs = d.focus * 1000;
       p.seconds = d.focus;
+      if (state.pomStorageCleared) pomNotifyStorageBroken();
+      else if (raw) toast('计时存档已损坏，已重置为默认时长', 'warn');
       updatePomDisplay();
       return;
     }
 
+    const totalMs = Number(saved.totalMs) > 0 ? Number(saved.totalMs) : d[saved.mode] * 1000;
     p.mode = saved.mode;
-    p.totalSeconds = Math.max(1, Math.round((saved.totalMs || d[saved.mode] * 1000) / 1000));
+    p.totalSeconds = Math.max(1, Math.round(totalMs / 1000));
     p.sessionId = saved.sessionId || null;
     $$('.pom-mode').forEach((b) => b.classList.toggle('active', b.dataset.pmode === p.mode));
 
-    if (saved.running && saved.endsAt) {
-      const remain = saved.endsAt - Date.now();
+    const endsAt = Number(saved.endsAt);
+    const hasEnds = Number.isFinite(endsAt) && endsAt > 0;
+    const savedRemain = Number(saved.remainMs);
+    const remainOk = Number.isFinite(savedRemain) && savedRemain > 0;
+
+    if (saved.running && hasEnds) {
+      let remain = endsAt - Date.now();
+      // 时钟被改/时区跳跃时，剩余量不可能大于总时长，夹紧防止出现 3 小时倒计时
+      if (remain > totalMs + 60 * 1000) remain = totalMs;
       if (remain > 0) {
         p.running = true;
-        p.endsAt = saved.endsAt;
+        p.endsAt = endsAt;
         p.remainMs = remain;
         p.seconds = Math.ceil(remain / 1000);
         pomStartInterval();
       } else {
         // 离开期间已经走完：补一次完成处理（幂等，不会重复累计）
         p.running = true;
-        p.endsAt = saved.endsAt;
+        p.endsAt = endsAt;
         p.remainMs = 0;
         p.seconds = 0;
         pomComplete();
       }
+    } else if (saved.running) {
+      // 只剩 running 却没有时间戳：恢复成“暂停在真实剩余量”，而不是退回满时长
+      p.running = false;
+      p.endsAt = null;
+      p.remainMs = remainOk ? Math.min(savedRemain, totalMs) : totalMs;
+      p.seconds = Math.ceil(p.remainMs / 1000);
     } else {
       p.running = false;
-      p.remainMs = Math.max(0, saved.remainMs || 0);
+      p.endsAt = null;
+      p.remainMs = remainOk ? Math.min(savedRemain, totalMs) : totalMs;
       p.seconds = Math.ceil(p.remainMs / 1000);
     }
+
     updatePomDisplay();
+    if (state.pomStorageCleared) pomNotifyStorageBroken();
   }
 
   async function logPomodoro(minutes) {
@@ -1485,8 +1606,10 @@
     set('#pomMinutesToday', s.minutesToday || 0);
 
     const hint = $('#pomSyncHint');
-    if (hint) hint.textContent = (state.meta.features && state.meta.features.pomodoro === false)
-      ? '未启用云端记录（需执行 V3 迁移）' : '已同步到数据库';
+    if (hint) hint.textContent = pomStorageBroken()
+      ? '本地存储被浏览器限制，刷新后计时无法恢复'
+      : ((state.meta.features && state.meta.features.pomodoro === false)
+        ? '未启用云端记录（需执行 V3 迁移）' : '已同步到数据库');
 
     const list = $('#pomHistory');
     if (!list) return;
@@ -2352,13 +2475,20 @@
       startPomTimer();
     });
 
-    // 番茄钟：标签页切回来 / 窗口重新获得焦点时立即校准，不等下一次 tick
+    // 番茄钟：切走时立刻落一次存档，切回来先校准（不等下一次 tick）
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && state.pom.running) pomTick();
+      if (document.hidden) {
+        if (state.pom.running) pomSave();
+        return;
+      }
+      if (state.pom.running) pomTick();
     });
     window.addEventListener('focus', () => {
       if (state.pom.running) pomTick();
     });
+    // 刷新 / 关闭 / 前进后退前的最后一道保险
+    window.addEventListener('pagehide', () => pomSave());
+    window.addEventListener('beforeunload', () => pomSave());
 
     // 首页：分析区间
     $('#dashRange')?.addEventListener('click', (e) => {
@@ -2699,6 +2829,10 @@
 
     // 番茄钟：恢复上次未结束的计时（用时间戳校准，不累减）
     pomRestore();
+    // 诊断入口：?pomdiag=1 把存储与计时状态直接弹出来
+    if (/(\?|&)pomdiag=1/.test(location.search) || location.hash === '#pomdiag') {
+      setTimeout(() => toast(JSON.stringify(window.__pomDiag())), 800);
+    }
 
     bind();
 
