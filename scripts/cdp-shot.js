@@ -73,8 +73,13 @@ function httpPut(p) {
     ws.send(JSON.stringify({ id: msgId, method, params }));
   });
 
+  const pageErrors = [];
   ws.addEventListener('message', (ev) => {
     const msg = JSON.parse(ev.data);
+    if (msg.method === 'Runtime.exceptionThrown') {
+      const d = msg.params.exceptionDetails;
+      pageErrors.push((d.exception && d.exception.description || d.text || '').split('\n')[0]);
+    }
     if (msg.id && pending.has(msg.id)) {
       const { resolve, reject } = pending.get(msg.id);
       pending.delete(msg.id);
@@ -145,6 +150,10 @@ function httpPut(p) {
     })()`;
     const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
     console.log(r.result.value);
+  }
+
+  if (args.includes('--errors')) {
+    console.log(pageErrors.length ? `JS_ERRORS=${pageErrors.length} ${JSON.stringify(pageErrors.slice(0, 3))}` : 'JS_ERRORS=0');
   }
 
   const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
