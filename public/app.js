@@ -35,6 +35,7 @@
     pomFocus: 'tm_pom_focus',
     pomShort: 'tm_pom_short',
     pomLong: 'tm_pom_long',
+    pomState: 'tm_pom_state',
     taskMode: 'tm_task_mode'
   };
 
@@ -101,7 +102,11 @@
       running: false,
       seconds: 25 * 60,
       totalSeconds: 25 * 60,
-      timer: null
+      timer: null,
+      endsAt: null,       // 运行中：结束时间戳（毫秒）
+      remainMs: 25 * 60 * 1000, // 暂停中：剩余毫秒
+      sessionId: null,
+      completing: false
     }
   };
 
@@ -415,7 +420,7 @@
     else if (v === 'analytics') renderAnalytics();
     else if (v === 'categories') renderCategories();
     else if (v === 'settings') renderSettings();
-    else if (v === 'ai') updateAIStatus();
+    else if (v === 'ai') scheduleAIVerify();
     updateNavBadges();
   }
 
@@ -1242,66 +1247,216 @@
   }
 
   function updatePomDisplay() {
-    const m = Math.floor(state.pom.seconds / 60);
-    const s = state.pom.seconds % 60;
+    const p = state.pom;
+    const total = p.totalSeconds || 1;
+    const m = Math.floor(p.seconds / 60);
+    const s = p.seconds % 60;
     const timeEl = $('#pomTime');
     if (timeEl) timeEl.textContent = `${pad(m)}:${pad(s)}`;
 
     const circumference = 2 * Math.PI * 118;
-    const progress = 1 - state.pom.seconds / state.pom.totalSeconds;
+    const progress = Math.min(1, Math.max(0, 1 - p.seconds / total));
     const ring = $('#pomProgress');
     if (ring) {
       ring.style.strokeDasharray = circumference;
       ring.style.strokeDashoffset = circumference * (1 - progress);
     }
     const btn = $('#pomStart');
-    if (btn) btn.innerHTML = state.pom.running ? icon('pause') : icon('play');
+    if (btn) btn.innerHTML = p.running ? icon('pause') : icon('play');
     updateMiniPom();
   }
 
+  /* ---------- 计时状态持久化（刷新后可恢复） ---------- */
+  function pomSave() {
+    const p = state.pom;
+    try {
+      // 从未开始过、且没暂停过，就不写存储，避免刷新后冒出个“已暂停”
+      if (!p.sessionId && !p.running) {
+        localStorage.removeItem(LS.pomState);
+        return;
+      }
+      const remainMs = p.running && p.endsAt ? Math.max(0, p.endsAt - Date.now()) : p.remainMs;
+      localStorage.setItem(LS.pomState, JSON.stringify({
+        mode: p.mode,
+        running: !!p.running,
+        endsAt: p.endsAt || null,
+        remainMs: remainMs,
+        totalMs: p.totalSeconds * 1000,
+        sessionId: p.sessionId || null,
+        savedAt: Date.now()
+      }));
+    } catch (_) {}
+  }
+
+  function pomClearSaved() {
+    try { localStorage.removeItem(LS.pomState); } catch (_) {}
+  }
+
+  /* 剩余毫秒：运行中按结束时间戳算，暂停时用保存的剩余量 */
+  function pomRemainMs() {
+    const p = state.pom;
+    if (p.running && p.endsAt) return Math.max(0, p.endsAt - Date.now());
+    return Math.max(0, p.remainMs);
+  }
+
+  function pomStartInterval() {
+    const p = state.pom;
+    if (p.timer) clearInterval(p.timer);
+    p.timer = setInterval(pomTick, 500);
+  }
+
+  function pomTick() {
+    const p = state.pom;
+    if (!p.running) return;
+    const remain = pomRemainMs();
+    p.seconds = Math.ceil(remain / 1000);
+    updatePomDisplay();
+    if (remain <= 0) pomComplete();
+  }
+
+  /* 结束只处理一次：清状态 → 记一次专注 → 切到下一个模式 */
+  function pomComplete() {
+    const p = state.pom;
+    if (p.completing) return;
+    p.completing = true;
+
+    p.running = false;
+    p.endsAt = null;
+    if (p.timer) { clearInterval(p.timer); p.timer = null; }
+    p.remainMs = 0;
+    p.seconds = 0;
+    updatePomDisplay();
+
+    const mode = p.mode;
+    const minutes = Math.round(p.totalSeconds / 60);
+    const sid = p.sessionId;
+
+    // 同一 sessionId 只允许写一条专注记录（刷新/多标签页也不会重复累计）
+    let alreadyLogged = false;
+    if (sid) {
+      const guardKey = `tm_pom_logged_${sid}`;
+      try {
+        alreadyLogged = localStorage.getItem(guardKey) === '1';
+        if (!alreadyLogged) localStorage.setItem(guardKey, '1');
+      } catch (_) {}
+    }
+
+    p.sessionId = null;
+    pomClearSaved();
+
+    if (mode === 'focus') {
+      if (!alreadyLogged) logPomodoro(minutes);
+      toast(`专注 ${minutes} 分钟完成，休息一下吧 ☕`);
+      setPomMode('short');
+    } else {
+      toast('休息结束，继续加油 💪');
+      setPomMode('focus');
+    }
+    p.completing = false;
+  }
+
   function setPomMode(mode) {
-    state.pom.mode = mode;
+    const p = state.pom;
     stopPomTimer();
+    p.mode = mode;
     const d = pomDurations();
-    state.pom.seconds = d[mode];
-    state.pom.totalSeconds = d[mode];
+    p.remainMs = d[mode] * 1000;
+    p.seconds = d[mode];
+    p.totalSeconds = d[mode];
+    p.sessionId = null;
+    pomClearSaved();
     $$('.pom-mode').forEach((b) => b.classList.toggle('active', b.dataset.pmode === mode));
     updatePomDisplay();
   }
 
   function startPomTimer() {
-    if (state.pom.running) { stopPomTimer(); return; }
-    state.pom.running = true;
-    state.pom.timer = setInterval(() => {
-      state.pom.seconds -= 1;
-      if (state.pom.seconds <= 0) {
-        stopPomTimer();
-        const minutes = Math.round(state.pom.totalSeconds / 60);
-        if (state.pom.mode === 'focus') {
-          logPomodoro(minutes);
-          toast(`专注 ${minutes} 分钟完成，休息一下吧 ☕`);
-          setPomMode('short');
-        } else {
-          toast('休息结束，继续加油 💪');
-          setPomMode('focus');
-        }
-      }
-      updatePomDisplay();
-    }, 1000);
+    const p = state.pom;
+    if (p.running) { pausePomTimer(); return; }
+
+    if (!p.remainMs || p.remainMs <= 0) p.remainMs = p.totalSeconds * 1000;
+    if (!p.sessionId) p.sessionId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    p.endsAt = Date.now() + p.remainMs;
+    p.running = true;
+    p.seconds = Math.ceil(p.remainMs / 1000);
+    pomStartInterval();
+    pomSave();
+    updatePomDisplay();
+  }
+
+  function pausePomTimer() {
+    const p = state.pom;
+    p.remainMs = pomRemainMs();
+    p.running = false;
+    p.endsAt = null;
+    if (p.timer) { clearInterval(p.timer); p.timer = null; }
+    p.seconds = Math.ceil(p.remainMs / 1000);
+    pomSave();
     updatePomDisplay();
   }
 
   function stopPomTimer() {
-    state.pom.running = false;
-    if (state.pom.timer) { clearInterval(state.pom.timer); state.pom.timer = null; }
+    const p = state.pom;
+    p.running = false;
+    p.endsAt = null;
+    if (p.timer) { clearInterval(p.timer); p.timer = null; }
     updatePomDisplay();
   }
 
   function resetPomTimer() {
+    const p = state.pom;
     stopPomTimer();
     const d = pomDurations();
-    state.pom.seconds = d[state.pom.mode];
-    state.pom.totalSeconds = d[state.pom.mode];
+    p.remainMs = d[p.mode] * 1000;
+    p.seconds = d[p.mode];
+    p.totalSeconds = d[p.mode];
+    p.sessionId = null;
+    pomClearSaved();
+    updatePomDisplay();
+  }
+
+  /* 启动时恢复上次未结束的计时 */
+  function pomRestore() {
+    const p = state.pom;
+    const d = pomDurations();
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(LS.pomState) || 'null'); } catch (_) { saved = null; }
+
+    if (!saved || !d[saved.mode]) {
+      p.mode = 'focus';
+      p.totalSeconds = d.focus;
+      p.remainMs = d.focus * 1000;
+      p.seconds = d.focus;
+      updatePomDisplay();
+      return;
+    }
+
+    p.mode = saved.mode;
+    p.totalSeconds = Math.max(1, Math.round((saved.totalMs || d[saved.mode] * 1000) / 1000));
+    p.sessionId = saved.sessionId || null;
+    $$('.pom-mode').forEach((b) => b.classList.toggle('active', b.dataset.pmode === p.mode));
+
+    if (saved.running && saved.endsAt) {
+      const remain = saved.endsAt - Date.now();
+      if (remain > 0) {
+        p.running = true;
+        p.endsAt = saved.endsAt;
+        p.remainMs = remain;
+        p.seconds = Math.ceil(remain / 1000);
+        pomStartInterval();
+      } else {
+        // 离开期间已经走完：补一次完成处理（幂等，不会重复累计）
+        p.running = true;
+        p.endsAt = saved.endsAt;
+        p.remainMs = 0;
+        p.seconds = 0;
+        pomComplete();
+      }
+    } else {
+      p.running = false;
+      p.remainMs = Math.max(0, saved.remainMs || 0);
+      p.seconds = Math.ceil(p.remainMs / 1000);
+    }
     updatePomDisplay();
   }
 
@@ -1977,29 +2132,71 @@
   // ============================================================
   // AI
   // ============================================================
-  async function updateAIStatus() {
+  async function updateAIStatus(verify = false) {
     const el = $('#aiStatus');
     const backend = $('#aiBackendStatus');
+    const note = $('#aiConfigNote');
     try {
-      const res = await fetch(API.aiStatus);
+      const res = await fetch(API.aiStatus + (verify ? '?verify=1' : ''));
       const data = await res.json();
       state.aiInfo = data;
-      const note = $('#aiConfigNote');
-      if (data.configured) {
-        if (el) { el.textContent = `已连接 · ${data.model}`; el.classList.add('connected'); }
-        if (backend) backend.innerHTML = '<span style="color:var(--success)">✓ 已配置 AI 服务</span>';
-        if (note) {
-          note.textContent = `当前使用 ${data.model}（${data.base.replace(/^https?:\/\//, '')}）。如需更换密钥或模型，在 Vercel 环境变量设置 AI_API_KEY / AI_MODEL 后重新部署即可，前端无需改动。`;
-        }
-      } else {
-        if (el) { el.textContent = '未配置'; el.classList.remove('connected'); }
+
+      if (!data.configured) {
+        if (el) { el.textContent = '未配置'; el.classList.remove('connected', 'error'); el.classList.add('warn'); }
         if (backend) backend.innerHTML = '<span style="color:var(--warning)">⚠️ 服务端未配置 AI_API_KEY，AI 助手暂不可用</span>';
         if (note) note.textContent = '启用方式：在 Vercel 环境变量中添加 AI_API_KEY（可选 AI_API_BASE、AI_MODEL），重新部署后生效。';
+        return;
+      }
+
+      const host = String(data.base || '').replace(/^https?:\/\//, '');
+      const bad = data.healthy === false;
+      const unknown = data.healthy === null || data.healthy === undefined;
+
+      if (bad) {
+        const msg = (data.lastError && data.lastError.message) || '服务商拒绝访问';
+        if (el) { el.textContent = '连接异常'; el.classList.remove('connected', 'warn'); el.classList.add('error'); }
+        if (backend) backend.innerHTML = `<span style="color:var(--danger)">✗ 密钥已配置，但实际调用失败：${esc(msg)}</span>`;
+        if (note) note.textContent = `当前配置：${data.model}（${host}）。密钥存在但服务商返回错误，请管理员确认 AI_API_KEY 是否有效、账户是否有余额，修改后重新部署。`;
+      } else if (unknown) {
+        if (el) { el.textContent = `已配置 · 未验证 · ${data.model}`; el.classList.remove('error', 'connected'); el.classList.add('warn'); }
+        if (backend) backend.innerHTML = '<span style="color:var(--success)">✓ 已配置 AI 服务（尚未实际调用验证）</span>';
+        if (note) note.textContent = `当前使用 ${data.model}（${host}）。首次提问后会自动记录真实可用状态。`;
+      } else {
+        if (el) { el.textContent = `已连接 · ${data.model}`; el.classList.remove('error', 'warn'); el.classList.add('connected'); }
+        if (backend) backend.innerHTML = '<span style="color:var(--success)">✓ AI 服务连接正常</span>';
+        if (note) {
+          note.textContent = `当前使用 ${data.model}（${host}）。如需更换密钥或模型，在 Vercel 环境变量设置 AI_API_KEY / AI_MODEL 后重新部署即可，前端无需改动。`;
+        }
       }
     } catch (_) {
-      if (el) { el.textContent = '状态未知'; el.classList.remove('connected'); }
-      if (backend) backend.textContent = '无法连接后端';
+      if (el) { el.textContent = '状态未知'; el.classList.remove('connected', 'error'); el.classList.add('warn'); }
+      if (backend) backend.textContent = '无法连接后端，请检查网络或服务状态';
     }
+  }
+
+  /* 把后端错误码翻译成用户能看懂的话 */
+  function aiErrorText(err) {
+    const map = {
+      NO_AI_KEY: 'AI 助手未启用：服务端还没有配置密钥',
+      AI_AUTH_FAILED: 'AI 密钥无效或已过期，请联系管理员检查服务端配置',
+      AI_TIMEOUT: 'AI 响应超时，请稍后重试',
+      AI_NETWORK_ERROR: '无法连接 AI 服务，请检查服务器网络',
+      AI_RATE_LIMIT: '请求太频繁，休息一下再问',
+      AI_QUOTA: 'AI 账户余额不足，请联系管理员'
+    };
+    return map[err.code] || err.message || '调用失败';
+  }
+
+  /* 进入 AI 页面时做一次真实探测，60 秒内不重复打上游 */
+  let aiVerifyAt = 0;
+  function scheduleAIVerify() {
+    const now = Date.now();
+    if (now - aiVerifyAt < 60000) {
+      updateAIStatus(false);
+      return;
+    }
+    aiVerifyAt = now;
+    updateAIStatus(true);
   }
 
   // AI 回复是 Markdown，做一层最小渲染：加粗、行内代码、有序/无序列表
@@ -2071,7 +2268,9 @@
       addAIMessage(res.reply || '（无内容）');
     } catch (err) {
       if (last) last.remove();
-      addAIMessage('❌ ' + err.message);
+      addAIMessage('❌ ' + aiErrorText(err));
+      // 让顶部状态条立刻反映真实情况（鉴权失败/超时/网络异常）
+      updateAIStatus(false);
     }
   }
 
@@ -2151,6 +2350,14 @@
     $('#miniPomStart')?.addEventListener('click', () => {
       if (state.view !== 'pomodoro') setView('pomodoro');
       startPomTimer();
+    });
+
+    // 番茄钟：标签页切回来 / 窗口重新获得焦点时立即校准，不等下一次 tick
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && state.pom.running) pomTick();
+    });
+    window.addEventListener('focus', () => {
+      if (state.pom.running) pomTick();
     });
 
     // 首页：分析区间
@@ -2490,10 +2697,8 @@
     applyTheme(state.theme);
     renderTodayText();
 
-    const d = pomDurations();
-    state.pom.seconds = d.focus;
-    state.pom.totalSeconds = d.focus;
-    updatePomDisplay();
+    // 番茄钟：恢复上次未结束的计时（用时间戳校准，不累减）
+    pomRestore();
 
     bind();
 

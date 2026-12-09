@@ -52,6 +52,63 @@ const AI_API_KEY = (
 const AI_API_BASE = (process.env.AI_API_BASE || 'https://api.deepseek.com').trim().replace(/\/+$/, '');
 const AI_MODEL = (process.env.AI_MODEL || process.env.DEEPSEEK_MODEL || 'deepseek-chat').trim();
 const AI_READY = !!AI_API_KEY;
+const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS || 20000);
+
+// AI 运行状态（仅内存，不含任何密钥；进程重启后重置为未验证）
+const aiState = {
+  healthy: AI_READY ? null : false, // null = 还没验证过
+  checkedAt: null,
+  lastError: null                   // { code, message, at }
+};
+
+function markAiOk() {
+  aiState.healthy = true;
+  aiState.checkedAt = new Date().toISOString();
+  aiState.lastError = null;
+}
+
+function markAiBad(code, message) {
+  aiState.healthy = false;
+  aiState.checkedAt = new Date().toISOString();
+  aiState.lastError = { code, message, at: aiState.checkedAt };
+}
+
+// 日志脱敏：任何看起来像密钥的串都替换掉
+function redact(s) {
+  return String(s == null ? '' : s)
+    .replace(/sk-[A-Za-z0-9_\-]{6,}/g, 'sk-***')
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer ***');
+}
+
+/**
+ * 主动探测上游可用性（GET /models，不消耗 token）
+ * 只在显式请求 ?verify=1 时调用，避免每次打开页面都打上游
+ */
+async function probeAiUpstream() {
+  if (!AI_READY) return;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const r = await fetch(`${AI_API_BASE}/models`, {
+      headers: { Authorization: `Bearer ${AI_API_KEY}` },
+      signal: ctrl.signal
+    });
+    if (r.ok) { markAiOk(); return; }
+    if (r.status === 401 || r.status === 403) {
+      markAiBad('AI_AUTH_FAILED', `API Key 无效或已过期（HTTP ${r.status}）`);
+    } else if (r.status === 404 || r.status === 405) {
+      // 少数服务商没有 /models，无法据此判断，保持“未验证”
+      aiState.checkedAt = new Date().toISOString();
+    } else {
+      markAiBad('AI_UPSTREAM_ERROR', `AI 服务返回 HTTP ${r.status}`);
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') markAiBad('AI_TIMEOUT', '连接 AI 服务超时（8 秒）');
+    else markAiBad('AI_NETWORK_ERROR', '无法连接 AI 服务，请检查服务器网络');
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // ------------------------------------------------------------
 // 基础中间件
@@ -904,13 +961,26 @@ app.post('/api/import', wrap(async (req, res) => {
 // ============================================================
 // AI 助手（后端代理，密钥不进前端）
 // ============================================================
-app.get('/api/ai/status', (req, res) => {
-  res.json({ success: true, configured: AI_READY, model: AI_MODEL, base: AI_API_BASE });
-});
+app.get('/api/ai/status', wrap(async (req, res) => {
+  // ?verify=1 时主动探测一次上游，避免前端把“有密钥”误当成“能用”
+  if (String(req.query.verify || '') === '1') await probeAiUpstream();
+
+  res.json({
+    success: true,
+    configured: AI_READY,
+    healthy: AI_READY ? aiState.healthy : false,   // null=未验证 / true=可用 / false=有问题
+    model: AI_MODEL,
+    base: AI_API_BASE,
+    checkedAt: aiState.checkedAt,
+    lastError: aiState.lastError
+  });
+}));
 
 app.post('/api/ai/chat', wrap(async (req, res) => {
   if (!AI_READY) {
-    return fail(res, 503, 'NO_AI_KEY', '服务端未配置 AI_API_KEY，AI 助手暂不可用');
+    return fail(res, 503, 'NO_AI_KEY', '服务端未配置 AI_API_KEY，AI 助手暂不可用', {
+      configured: false
+    });
   }
 
   const message = cleanText((req.body || {}).message, 1000);
@@ -930,6 +1000,9 @@ app.post('/api/ai/chat', wrap(async (req, res) => {
     summary || '（暂无任务）'
   ].join('\n');
 
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), AI_TIMEOUT_MS);
+
   try {
     const r = await fetch(`${AI_API_BASE}/chat/completions`, {
       method: 'POST',
@@ -945,28 +1018,56 @@ app.post('/api/ai/chat', wrap(async (req, res) => {
         ],
         temperature: 0.7,
         max_tokens: 800
-      })
+      }),
+      signal: ctrl.signal
     });
 
     const text = await r.text();
     if (!r.ok) {
-      const hint = r.status === 401 ? 'API Key 无效或已过期'
-        : r.status === 402 ? '账户余额不足'
-        : r.status === 429 ? '请求过于频繁'
-        : r.status >= 500 ? 'AI 服务端异常'
-        : '调用 AI 接口失败';
-      console.error(`[ai/chat] 上游 ${r.status}:`, text.slice(0, 300));
-      return fail(res, 502, 'AI_UPSTREAM_ERROR', `${hint}（HTTP ${r.status}）`, { detail: text.slice(0, 300) });
+      // 日志只保留脱敏后的片段，绝不打印 Authorization
+      console.error(`[ai/chat] 上游 ${r.status}:`, redact(text).slice(0, 200));
+
+      if (r.status === 401 || r.status === 403) {
+        markAiBad('AI_AUTH_FAILED', `API Key 无效或已过期（HTTP ${r.status}）`);
+        return fail(res, 502, 'AI_AUTH_FAILED',
+          `AI 服务鉴权失败（HTTP ${r.status}）：服务商拒绝了当前密钥，请管理员检查 AI_API_KEY`, {
+            upstreamStatus: r.status
+          });
+      }
+      if (r.status === 402) {
+        markAiBad('AI_QUOTA', 'AI 账户余额不足（HTTP 402）');
+        return fail(res, 502, 'AI_QUOTA', 'AI 服务账户余额不足，请管理员充值后重试', { upstreamStatus: 402 });
+      }
+      if (r.status === 429) {
+        markAiBad('AI_RATE_LIMIT', '请求过于频繁（HTTP 429）');
+        return fail(res, 502, 'AI_RATE_LIMIT', 'AI 服务限流，请稍后再试', { upstreamStatus: 429 });
+      }
+
+      markAiBad('AI_UPSTREAM_ERROR', `AI 服务返回 HTTP ${r.status}`);
+      const hint = r.status >= 500 ? 'AI 服务端异常' : '调用 AI 接口失败';
+      return fail(res, 502, 'AI_UPSTREAM_ERROR', `${hint}（HTTP ${r.status}）`, {
+        upstreamStatus: r.status
+      });
     }
 
     const json = JSON.parse(text);
     const reply = json.choices && json.choices[0] && json.choices[0].message
       ? json.choices[0].message.content
       : '';
+    markAiOk();
     res.json({ success: true, reply: reply || '（AI 未返回内容）', model: AI_MODEL });
   } catch (err) {
-    console.error('[ai/chat] 请求失败：', err.message);
-    fail(res, 502, 'AI_NETWORK_ERROR', '无法连接 AI 服务：' + err.message);
+    if (err.name === 'AbortError') {
+      console.error(`[ai/chat] 请求超时（${AI_TIMEOUT_MS}ms）`);
+      markAiBad('AI_TIMEOUT', `AI 服务响应超时（${Math.round(AI_TIMEOUT_MS / 1000)} 秒）`);
+      return fail(res, 504, 'AI_TIMEOUT',
+        `AI 服务响应超时（${Math.round(AI_TIMEOUT_MS / 1000)} 秒），请稍后重试`);
+    }
+    console.error('[ai/chat] 请求失败：', redact(err.message).slice(0, 200));
+    markAiBad('AI_NETWORK_ERROR', '无法连接 AI 服务，请检查服务器网络');
+    return fail(res, 502, 'AI_NETWORK_ERROR', '无法连接 AI 服务，请检查服务器网络');
+  } finally {
+    clearTimeout(timer);
   }
 }));
 
@@ -1021,6 +1122,7 @@ app.get('/api/health', async (req, res) => {
     version: '3.0',
     configured: CONFIGURED,
     ai: AI_READY,
+    aiHealthy: AI_READY ? aiState.healthy : false,   // null=未验证 / true / false
     db: { keySource: DB_KEY_SOURCE }  // 仅标识凭据来源，绝不返回密钥内容
   };
   if (!CONFIGURED) return res.json({ ...base, database: { reachable: false } });

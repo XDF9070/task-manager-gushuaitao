@@ -1665,6 +1665,15 @@ body {
   color: var(--success);
 }
 
+.ai-status.error {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.ai-status.warn {
+  color: var(--warning);
+}
+
 .ai-messages {
   flex: 1;
   overflow-y: auto;
@@ -3533,4 +3542,89 @@ body {
 
 [data-theme="dark"] .bell-dot {
   border-color: #1b1930;
+}
+
+
+/* ============================================================
+   P1 移动端适配修正（≤480px 为主，390/375 为基准）
+   ------------------------------------------------------------
+   问题：任务行、番茄钟卡片、专注记录在窄屏下采用 nowrap 布局，
+        固定宽度的胶囊/按钮把内容顶出视口，出现横向滚动。
+   处理：允许换行 + 关键容器 min-width:0，不改桌面端布局。
+   ============================================================ */
+@media (max-width: 480px) {
+  /* 指标卡：两列已经够挤，压缩内边距与图标，避免数字被挤出去 */
+  .stat-row { gap: 8px; }
+  .stat-tile { padding: 11px 10px; gap: 8px; border-radius: 14px; }
+  .tile-ico { width: 32px; height: 32px; border-radius: 10px; }
+  .tile-ico .icon { width: 17px; height: 17px; }
+  .tile-label { font-size: 11px; }
+  .tile-value { font-size: 17px; }
+  .tile-sep { margin: 0 2px; font-size: 13px; }
+  .tile-delta { font-size: 11px; }
+
+
+  /* 筛选标签：手机上横滑，而不是把每个字挤成一列 */
+  .tabs {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    padding: 8px 12px;
+    font-size: 12px;
+  }
+
+  /* 分类 chips 同样横滑 */
+  .cat-chips {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+  }
+  .cat-chips::-webkit-scrollbar { display: none; }
+  .cat-chips > * { flex: 0 0 auto; }
+
+  /* 任务行：窄屏允许换行，标题仍可省略号，胶囊掉到第二行 */
+  .task {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    gap: 8px;
+    padding: 11px 2px;
+  }
+  .task-title {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .task-acts {
+    opacity: 1;          /* 手机没有 hover，操作按钮常显 */
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+  .task:hover { padding-left: 10px; padding-right: 10px; }
+  .due { font-size: 11px; }
+  .cat-pill, .done-tag, .repeat-tag, .sub-progress { font-size: 10px; }
+
+  /* 番茄钟：卡片不再用 max-width 撑宽视口 */
+  .pomodoro-container { flex-direction: column; gap: 14px; }
+  .pomodoro-card { max-width: 100%; }
+  .pom-mode { padding: 8px 12px; font-size: 12px; }
+  .pomodoro-time b { font-size: 44px; }
+  .pom-ring-svg { width: 100%; height: auto; max-width: 260px; }
+  .pomodoro-stats { gap: 6px; }
+  .pom-stat b { font-size: 17px; }
+
+  /* 专注记录：允许换行，时间靠右不再把行顶宽 */
+  .pom-history-item { gap: 6px; flex-wrap: wrap; font-size: 12px; }
+  .pom-history-item .ph-time { margin-left: auto; }
+
+  /* 看板列在手机上横向滚动，而不是把整页顶宽 */
+  .kanban-board {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
 }
