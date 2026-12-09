@@ -36,7 +36,8 @@
     pomShort: 'tm_pom_short',
     pomLong: 'tm_pom_long',
     pomState: 'tm_pom_state',
-    taskMode: 'tm_task_mode'
+    taskMode: 'tm_task_mode',
+    view: 'tm_view'
   };
 
   const FALLBACK_CATS = [
@@ -380,6 +381,14 @@
   // ============================================================
   // 视图切换
   // ============================================================
+  const VIEW_KEYS = ['dashboard', 'today', 'calendar', 'tasks', 'plan', 'pomodoro', 'analytics', 'categories', 'settings', 'ai'];
+
+  /* 刷新后回到上次停留的页面（存储不可用时自动回落首页，不报错） */
+  function restoreView() {
+    const saved = storeGet(LS.view);
+    return VIEW_KEYS.indexOf(saved) >= 0 ? saved : 'dashboard';
+  }
+
   function setView(view) {
     const titleKey = view;
     // 看板视图是任务管理的子模式，单独做成导航入口
@@ -393,6 +402,8 @@
     }
     state.lastNav = view;
     state.view = view;
+    // 记住当前页面：刷新后回到这里，而不是被重置成首页
+    storeSet(LS.view, view);
     const map = {
       dashboard: 'viewDashboard', today: 'viewToday', calendar: 'viewCalendar',
       tasks: 'viewTasks', plan: 'viewPlan', pomodoro: 'viewPomodoro',
@@ -2827,6 +2838,9 @@
     applyTheme(state.theme);
     renderTodayText();
 
+    // 先定住要显示的页面，避免加载过程中的中间渲染落到首页再跳
+    state.view = restoreView();
+
     // 番茄钟：恢复上次未结束的计时（用时间戳校准，不累减）
     pomRestore();
     // 诊断入口：?pomdiag=1 把存储与计时状态直接弹出来
@@ -2841,7 +2855,9 @@
     await loadTasks();
     await Promise.all([loadPomodoroStats(), loadHeatmap()]);
 
-    renderCurrentView();
+    // 恢复上次页面：setView 内部会调用 renderCurrentView，不再重复渲染
+    // 注意：看板是 tasks 的子模式，必须用 'kanban' 进入，否则会被切回列表
+    setView(state.view === 'tasks' && state.taskMode === 'kanban' ? 'kanban' : state.view);
     updateAIStatus();
     checkReminder();
   }
