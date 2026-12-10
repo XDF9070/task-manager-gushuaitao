@@ -4078,3 +4078,52 @@ body {
   .album-viewer-acts .btn-secondary { flex: 1; justify-content: center; }
   .album-progress { right: 8px; left: 8px; bottom: 8px; width: auto; }
 }
+
+/* ============================================================
+   页面背景图（本地静态资源，不外链、不进 Storage）
+   · 用固定定位的伪元素承载图片，便于单独虚化，不影响正文与卡片
+   · 叠一层浅色蒙版，保证背景上的文字仍有足够对比度
+   ============================================================ */
+body { background-color: var(--bg); }
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: -28px;                 /* 留出余量，虚化后边缘不会透出浅色缝 */
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(247, 247, 252, 0.60) 55%, rgba(247, 247, 252, 0.72) 100%),
+    url("/assets/bg.jpg");
+  background-position: center center, center 30%;
+  background-size: cover, cover;
+  background-repeat: no-repeat, no-repeat;
+  filter: blur(7px) saturate(1.02);
+  transform: scale(1.03);
+}
+
+/* 主内容区原本是不透明的 --bg，这里让出来才能看到背景；卡片仍为纯白，对比度不变 */
+.main { background: transparent; }
+
+[data-theme="dark"] body::before {
+  background-image:
+    linear-gradient(180deg, rgba(18, 16, 32, 0.86) 0%, rgba(13, 11, 22, 0.92) 58%, rgba(13, 11, 22, 0.95) 100%),
+    url("/assets/bg.jpg");
+  filter: blur(8px) saturate(0.9) brightness(0.85);
+}
+
+/* 窄屏：图片细节更抢眼，蒙版加重，避免正文发花 */
+@media (max-width: 900px) {
+  body::before {
+    inset: -20px;
+    background-image:
+      linear-gradient(180deg, rgba(255, 255, 255, 0.52) 0%, rgba(247, 247, 252, 0.68) 60%, rgba(247, 247, 252, 0.78) 100%),
+      url("/assets/bg.jpg");
+    filter: blur(9px) saturate(1);
+  }
+}
+
+/* 减弱动效偏好下也保持稳定（固定层不参与滚动） */
+@media (prefers-reduced-motion: reduce) {
+  body::before { transform: none; }
+}
