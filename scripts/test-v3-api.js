@@ -15,16 +15,41 @@ function check(name, ok, detail = '') {
   else { fail++; failures.push(name); console.log(`  FAIL  ${name}${detail ? ' — ' + detail : ''}`); }
 }
 
-async function api(method, path, body) {
+let TM_COOKIE = process.env.TM_COOKIE || '';
+let loginTried = false;
+
+async function rawApi(method, path, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (TM_COOKIE) headers.Cookie = TM_COOKIE;
   const res = await fetch(BASE + path, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   let json = null;
   const text = await res.text();
   try { json = JSON.parse(text); } catch { json = { raw: text }; }
   return { status: res.status, json, text, headers: res.headers };
+}
+
+/* 项目已启用统一密码登录：无会话时用 SITE_PASSWORD 自动登录一次 */
+async function ensureLogin() {
+  const pwd = process.env.SITE_PASSWORD;
+  if (!pwd || loginTried) return;
+  loginTried = true;
+  const r = await rawApi('POST', '/api/login', { password: pwd });
+  const sc = r.headers.getSetCookie ? r.headers.getSetCookie() : [r.headers.get('set-cookie') || ''];
+  const m = /tm_session=([^;]+)/.exec(sc.join(';'));
+  if (m) TM_COOKIE = 'tm_session=' + m[1];
+}
+
+async function api(method, path, body) {
+  let res = await rawApi(method, path, body);
+  if (res.status === 401 && !loginTried && process.env.SITE_PASSWORD) {
+    await ensureLogin();
+    res = await rawApi(method, path, body);
+  }
+  return res;
 }
 
 const createdTaskIds = [];

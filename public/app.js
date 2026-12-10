@@ -23,7 +23,10 @@
     export: '/api/export',
     import: '/api/import',
     aiStatus: '/api/ai/status',
-    aiChat: '/api/ai/chat'
+    aiChat: '/api/ai/chat',
+    albums: '/api/albums',
+    photos: '/api/photos',
+    photoSign: '/api/photos/sign'
   };
 
   const LS = {
@@ -37,7 +40,9 @@
     pomLong: 'tm_pom_long',
     pomState: 'tm_pom_state',
     taskMode: 'tm_task_mode',
-    view: 'tm_view'
+    view: 'tm_view',
+    albumFilter: 'tm_album_filter',
+    albumSort: 'tm_album_sort'
   };
 
   const FALLBACK_CATS = [
@@ -65,6 +70,7 @@
     pomodoro: '番茄钟',
     analytics: '数据分析',
     categories: '分类管理',
+    album: '我的相册',
     settings: '个性化设置',
     ai: 'AI 任务助手'
   };
@@ -92,6 +98,23 @@
     theme: localStorage.getItem(LS.theme) || 'light',
     remind: localStorage.getItem(LS.remind) !== '0',
     taskMode: localStorage.getItem(LS.taskMode) || 'list',
+    album: {
+      loaded: false,
+      loading: false,
+      albumList: [],
+      photos: [],
+      total: 0,
+      albumCount: 0,
+      filter: localStorage.getItem(LS.albumFilter) || '全部',
+      sort: localStorage.getItem(LS.albumSort) || 'desc',
+      maxMB: 8,
+      bucket: 'photos',
+      storageReady: null,
+      error: null,
+      retriedSign: false,
+      viewerId: null,
+      editingId: null
+    },
     planTab: 'upcoming',
     calDate: new Date(),
     calView: 'month',
@@ -379,9 +402,557 @@
   }
 
   // ============================================================
+  // 我的相册
+  //   设计要点：
+  //   · 按需加载：进入相册页才请求，不拖慢整个应用启动
+  //   · 图片永远是后端签发的短时 signed URL；过期后自动换一次
+  //   · 上传前先做前端校验（类型/大小/文件名），后端还会再校验一次
+  // ============================================================
+  const ALBUM_ALL = '全部';
+  const ALBUM_DEFAULT_MB = 8;
+  const ALBUM_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+  const ALBUM_EXT_RE = /\.(jpe?g|png|webp)$/i;
+
+  function albumSelected() {
+    return state.album.filter || ALBUM_ALL;
+  }
+
+  function albumQuery(extra) {
+    const f = albumSelected();
+    const parts = [`sort=${state.album.sort === 'asc' ? 'asc' : 'desc'}`];
+    if (f && f !== ALBUM_ALL) parts.push(`album=${encodeURIComponent(f)}`);
+    if (extra) parts.push(extra);
+    return parts.join('&');
+  }
+
+  async function loadAlbumData(force = false) {
+    const a = state.album;
+    if (a.loading) return;
+    a.loading = true;
+    a.error = null;
+    if (!a.loaded) renderAlbumLoading(true);
+    try {
+      const [albums, photos] = await Promise.all([
+        api(API.albums),
+        api(`${API.photos}?${albumQuery()}`)
+      ]);
+      a.albumList = albums.data || [];
+      a.total = Number(albums.total) || 0;
+      a.albumCount = Number(albums.albumCount) || a.albumList.length;
+      a.maxMB = Number(albums.maxMB) || ALBUM_DEFAULT_MB;
+      a.bucket = albums.bucket || 'photos';
+      a.photos = photos.data || [];
+      a.storageReady = photos.storageReady;
+      a.loaded = true;
+      a.retriedSign = false;
+      // 有记录但一张都签不出地址 → 基本是 bucket 没建好
+      if (a.storageReady === false && !a.retriedSign) {
+        a.retriedSign = true;
+        setTimeout(() => resignAlbumPhotos(a.photos.map((p) => p.id)), 60);
+      }
+    } catch (err) {
+      a.error = err;
+      a.photos = [];
+      a.loaded = true;
+    } finally {
+      a.loading = false;
+      renderAlbumLoading(false);
+      renderAlbum();
+    }
+  }
+
+  /* 只重建照片列表（切分类/换排序时用，省掉一次相册列表请求） */
+  async function loadAlbumPhotos() {
+    const a = state.album;
+    if (a.loading) return;
+    a.loading = true;
+    renderAlbumLoading(true);
+    try {
+      const photos = await api(`${API.photos}?${albumQuery()}`);
+      a.photos = photos.data || [];
+      a.storageReady = photos.storageReady;
+      a.error = null;
+    } catch (err) {
+      a.error = err;
+      a.photos = [];
+    } finally {
+      a.loading = false;
+      renderAlbumLoading(false);
+      renderAlbum();
+    }
+  }
+
+  /* 签名地址过期（默认 1 小时）→ 批量换新的 */
+  async function resignAlbumPhotos(ids) {
+    if (!ids || !ids.length) return;
+    try {
+      const r = await postJSON(API.photoSign, { ids: ids.slice(0, 100) });
+      const map = new Map((r.data || []).map((x) => [String(x.id), x.url]));
+      state.album.photos.forEach((p) => { const u = map.get(String(p.id)); if (u) p.url = u; });
+      renderAlbumGrid();
+    } catch (_) {}
+  }
+
+  function renderAlbum() {
+    const a = state.album;
+    if (!a.loaded) return;
+
+    // ---- 统计 ----
+    const totalEl = $('#albumPhotoCount');
+    if (totalEl) totalEl.textContent = String(a.total || 0);
+    const cntEl = $('#albumCount');
+    if (cntEl) cntEl.textContent = String(a.albumCount || 0);
+
+    const latest = (a.photos.length ? a.photos : [])
+      .slice()
+      .sort((x, y) => new Date(y.createdAt).getTime() - new Date(x.createdAt).getTime())[0];
+    const latestEl = $('#albumLatest');
+    if (latestEl) latestEl.textContent = latest ? relTime(latest.createdAt) : '—';
+
+    // ---- 提示条 ----
+    const banner = $('#albumBanner');
+    const bText = $('#albumBannerText');
+    let msg = '';
+    if (a.error) {
+      if (a.error.code === 'NO_ALBUM_MIGRATION') {
+        msg = '⚠️ 数据库还没有相册表：请在 Supabase SQL Editor 执行 supabase/migration-v4-album.sql，然后刷新本页。';
+      } else if (a.error.code === 'ALBUM_BUCKET_MISSING') {
+        msg = `⚠️ Storage 里还没有私有 bucket「${a.bucket || 'photos'}」：执行同一份 SQL 会自动创建，之后即可上传。`;
+      } else {
+        msg = '⚠️ 相册加载失败：' + a.error.message;
+      }
+    } else if (a.storageReady === false) {
+      msg = '⚠️ 照片记录在，但预览地址签名失败：请确认 Storage bucket 已创建且服务端用的是 service_role key。';
+    }
+    if (banner && bText) {
+      bText.textContent = msg;
+      banner.hidden = !msg;
+    }
+
+    // ---- 分类筛选 ----
+    const chips = $('#albumChips');
+    if (chips) {
+      const list = [{ name: ALBUM_ALL, count: a.total || 0 }].concat(
+        (a.albumList || []).map((x) => ({ name: x.name, count: x.count || 0 }))
+      );
+      chips.innerHTML = list.map((x) => {
+        const on = albumSelected() === x.name ? ' active' : '';
+        return `<button class="album-chip${on}" data-album-chip="${esc(x.name)}">${esc(x.name)}<i>${x.count}</i></button>`;
+      }).join('');
+    }
+
+    const titleEl = $('#albumGridTitle');
+    if (titleEl) titleEl.textContent = albumSelected() === ALBUM_ALL ? '全部照片' : albumSelected();
+
+    renderAlbumGrid();
+    renderAlbumRecent();
+  }
+
+  function renderAlbumLoading(on) {
+    const el = $('#albumLoading');
+    if (el) el.hidden = !on;
+  }
+
+  function renderAlbumGrid() {
+    const a = state.album;
+    const grid = $('#albumGrid');
+    const empty = $('#albumEmpty');
+    if (!grid) return;
+
+    if (!a.photos.length) {
+      grid.innerHTML = '';
+      if (empty) empty.hidden = false;
+      return;
+    }
+    if (empty) empty.hidden = true;
+
+    grid.innerHTML = a.photos.map((p) => {
+      const meta = [p.albumName, relTime(p.createdAt)].filter(Boolean).join(' · ');
+      const media = p.url
+        ? `<img src="${esc(p.url)}" alt="${esc(p.name)}" loading="lazy" data-photo-src="${esc(p.id)}">`
+        : `<div class="album-tile-fallback">预览地址不可用<br>点开可重试</div>`;
+      return `
+        <article class="album-tile" data-photo-id="${esc(p.id)}" tabindex="0">
+          ${media}
+          <div class="album-tile-acts">
+            <button class="album-tile-btn" data-photo-act="edit" aria-label="编辑">${icon('edit')}</button>
+            <button class="album-tile-btn danger" data-photo-act="del" aria-label="删除">${icon('trash')}</button>
+          </div>
+          <div class="album-tile-meta">
+            <b>${esc(p.name)}</b>
+            <span>${esc(meta)}</span>
+          </div>
+        </article>`;
+    }).join('');
+
+    // 图片加载失败（多半是签名过期）→ 换一次地址
+    $$('img[data-photo-src]', grid).forEach((img) => {
+      img.addEventListener('error', () => {
+        const ids = Array.from(new Set($$('img[data-photo-src]', grid)
+          .filter((x) => !x.dataset.retried)
+          .map((x) => x.dataset.photoSrc)));
+        if (!ids.length) return;
+        $$('img[data-photo-src]', grid).forEach((x) => { x.dataset.retried = '1'; });
+        resignAlbumPhotos(ids);
+      }, { once: true });
+    });
+  }
+
+  function renderAlbumRecent() {
+    const a = state.album;
+    const card = $('#albumRecentCard');
+    const box = $('#albumRecent');
+    if (!card || !box) return;
+
+    const recent = a.photos.slice()
+      .sort((x, y) => new Date(y.createdAt).getTime() - new Date(x.createdAt).getTime())
+      .slice(0, 10);
+
+    if (!recent.length) { card.hidden = true; box.innerHTML = ''; return; }
+    card.hidden = false;
+
+    const hint = $('#albumRecentHint');
+    if (hint) hint.textContent = `最近 ${recent.length} 张`;
+
+    box.innerHTML = recent.map((p) => `
+      <div class="album-recent-item" data-photo-id="${esc(p.id)}">
+        ${p.url ? `<img src="${esc(p.url)}" alt="${esc(p.name)}" loading="lazy">` : '<span style="display:block;height:96px;border:1px dashed var(--border-2);border-radius:10px"></span>'}
+        <span>${esc(p.name)}</span>
+      </div>`).join('');
+  }
+
+  function albumById(id) {
+    return state.album.photos.find((p) => String(p.id) === String(id)) || null;
+  }
+
+  // ---------- 查看器 ----------
+  function openAlbumViewer(id) {
+    const p = albumById(id);
+    if (!p) return;
+    state.album.viewerId = p.id;
+    const img = $('#albumViewerImg');
+    if (img) {
+      img.src = p.url || '';
+      img.alt = p.name || '照片';
+    }
+    const nameEl = $('#albumViewerName');
+    if (nameEl) nameEl.textContent = p.name;
+    const metaEl = $('#albumViewerMeta');
+    if (metaEl) {
+      const kb = p.size ? (p.size >= 1024 * 1024 ? `${(p.size / 1024 / 1024).toFixed(1)} MB` : `${Math.round(p.size / 1024)} KB`) : '';
+      metaEl.textContent = [p.albumName, kb, relTime(p.createdAt)].filter(Boolean).join(' · ');
+    }
+    const descEl = $('#albumViewerDesc');
+    if (descEl) {
+      descEl.textContent = p.description || '';
+      descEl.hidden = !p.description;
+    }
+    const box = $('#albumViewer');
+    if (box) box.hidden = false;
+  }
+
+  function closeAlbumViewer() {
+    const box = $('#albumViewer');
+    if (box) box.hidden = true;
+    state.album.viewerId = null;
+  }
+
+  // ---------- 新建相册 ----------
+  function openAlbumNew() {
+    const input = $('#albumNewName');
+    if (input) input.value = '';
+    const m = $('#albumNewModal');
+    if (m) m.hidden = false;
+    if (input) setTimeout(() => input.focus(), 50);
+  }
+  function closeAlbumNew() {
+    const m = $('#albumNewModal');
+    if (m) m.hidden = true;
+  }
+  async function createAlbum() {
+    const input = $('#albumNewName');
+    const name = (input && input.value || '').trim();
+    if (!name) { toast('请先填写相册名称', 'warn'); return; }
+    const btn = $('#albumNewOk');
+    if (btn) btn.disabled = true;
+    try {
+      await postJSON(API.albums, { album_name: name });
+      closeAlbumNew();
+      toast('相册「' + name + '」已创建');
+      state.album.filter = name;
+      storeSet(LS.albumFilter, name);
+      await loadAlbumData(true);
+    } catch (err) {
+      toast('创建失败：' + err.message, 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ---------- 编辑照片 ----------
+  function openAlbumEdit(id) {
+    const p = albumById(id);
+    if (!p) return;
+    state.album.editingId = p.id;
+    const nameEl = $('#albumEditName');
+    if (nameEl) nameEl.value = p.name;
+    const descEl = $('#albumEditDesc');
+    if (descEl) descEl.value = p.description || '';
+
+    const sel = $('#albumEditAlbum');
+    if (sel) {
+      const names = (state.album.albumList || []).map((x) => x.name);
+      if (names.indexOf(p.albumName) < 0) names.unshift(p.albumName);
+      sel.innerHTML = names.map((n) => `<option value="${esc(n)}"${n === p.albumName ? ' selected' : ''}>${esc(n)}</option>`).join('');
+    }
+    const m = $('#albumEditModal');
+    if (m) m.hidden = false;
+  }
+  function closeAlbumEdit() {
+    const m = $('#albumEditModal');
+    if (m) m.hidden = true;
+    state.album.editingId = null;
+  }
+  async function saveAlbumEdit() {
+    const id = state.album.editingId;
+    if (!id) return;
+    const name = ($('#albumEditName')?.value || '').trim();
+    if (!name) { toast('照片名称不能为空', 'warn'); return; }
+    const albumName = $('#albumEditAlbum')?.value || '';
+    const description = ($('#albumEditDesc')?.value || '').trim();
+    const btn = $('#albumEditSave');
+    if (btn) btn.disabled = true;
+    try {
+      await patchJSON(`${API.photos}/${id}`, { photo_name: name, description, album_name: albumName });
+      closeAlbumEdit();
+      closeAlbumViewer();
+      toast('已保存');
+      await loadAlbumData(true);
+    } catch (err) {
+      toast('保存失败：' + err.message, 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ---------- 删除照片 ----------
+  async function deleteAlbumPhoto(id) {
+    const p = albumById(id);
+    if (!p) return;
+    const yes = await openConfirm(p.name);
+    if (!yes) return;
+    try {
+      const r = await api(`${API.photos}/${id}`, { method: 'DELETE' });
+      closeAlbumViewer();
+      if (r && r.storageDeleted === false) {
+        toast('元数据已删除，但存储文件清理失败：' + (r.storageError || '未知原因'), 'warn');
+      } else {
+        toast('照片已删除');
+      }
+      await loadAlbumData(true);
+    } catch (err) {
+      toast('删除失败：' + err.message, 'err');
+    }
+  }
+
+  // ---------- 上传 ----------
+  function setAlbumProgress(visible, title, done, total, items) {
+    const box = $('#albumProgress');
+    if (!box) return;
+    box.hidden = !visible;
+    if (!visible) return;
+    const t = $('#albumProgressTitle');
+    if (t) t.textContent = title;
+    const c = $('#albumProgressCount');
+    if (c) c.textContent = `${done} / ${total}`;
+    const bar = $('#albumProgressBar');
+    if (bar) bar.style.width = total ? `${Math.round((done / total) * 100)}%` : '0%';
+    const list = $('#albumProgressList');
+    if (list && items) {
+      list.innerHTML = items.map((x) => `<li class="${x.state === 'ok' ? 'ok' : x.state === 'bad' ? 'bad' : ''}"><span>${esc(x.text)}</span></li>`).join('');
+    }
+  }
+
+  async function uploadAlbumFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+
+    const a = state.album;
+    const maxMB = a.maxMB || ALBUM_DEFAULT_MB;
+    const queue = [];
+    const items = [];
+
+    files.forEach((f) => {
+      const name = f.name || '未命名';
+      if (!ALBUM_TYPES.includes(f.type) || !ALBUM_EXT_RE.test(name)) {
+        items.push({ text: `${name} · 类型不支持`, state: 'bad' });
+        return;
+      }
+      if (!f.size) { items.push({ text: `${name} · 文件为空`, state: 'bad' }); return; }
+      if (f.size > maxMB * 1024 * 1024) {
+        items.push({ text: `${name} · 超过 ${maxMB} MB`, state: 'bad' });
+        return;
+      }
+      if (/[\u0000-\u001f\\/:*?"<>|]/.test(name)) {
+        items.push({ text: `${name} · 文件名含非法字符`, state: 'bad' });
+        return;
+      }
+      queue.push(f);
+      items.push({ text: `${name} · 等待上传`, state: 'wait' });
+    });
+
+    if (!queue.length) {
+      setAlbumProgress(true, '没有可上传的图片', 0, items.length, items);
+      setTimeout(() => setAlbumProgress(false), 3000);
+      toast('所有文件都没通过校验，请检查类型与大小', 'err');
+      return;
+    }
+
+    const albumName = albumSelected() === ALBUM_ALL ? ALBUM_EXTRA_ALBUM() : albumSelected();
+    let done = 0;
+    let okCount = 0;
+    setAlbumProgress(true, '正在上传…', done, queue.length, items);
+
+    for (const f of queue) {
+      const slot = items.find((x) => x.text === `${f.name} · 等待上传`);
+      if (slot) { slot.text = `${f.name} · 上传中`; slot.state = 'wait'; }
+      setAlbumProgress(true, '正在上传…', done, queue.length, items);
+      try {
+        const res = await fetch(
+          `${API.photos}?name=${encodeURIComponent(f.name)}&album=${encodeURIComponent(albumName)}`,
+          { method: 'POST', headers: { 'Content-Type': f.type }, body: f }
+        );
+        let json = null;
+        try { json = await res.json(); } catch (_) {}
+        if (!res.ok || !json || json.success === false) {
+          throw new Error((json && json.message) || `上传失败（HTTP ${res.status}）`);
+        }
+        okCount += 1;
+        if (slot) { slot.text = `${f.name} · 已上传`; slot.state = 'ok'; }
+      } catch (err) {
+        if (slot) { slot.text = `${f.name} · ${err.message}`; slot.state = 'bad'; }
+      }
+      done += 1;
+      setAlbumProgress(true, '正在上传…', done, queue.length, items);
+    }
+
+    const failed = queue.length - okCount;
+    setAlbumProgress(true, failed ? '上传结束（有失败）' : '上传完成', done, queue.length, items);
+    setTimeout(() => setAlbumProgress(false), 3200);
+
+    if (okCount) {
+      toast(`成功上传 ${okCount} 张${failed ? `，${failed} 张失败` : ''}`, failed ? 'warn' : 'ok');
+      await loadAlbumData(true);
+    } else {
+      toast('全部上传失败，原因见右下角列表', 'err');
+    }
+  }
+
+  /* 「全部」分类下上传 → 落到「未分类」，与后端默认一致 */
+  function ALBUM_EXTRA_ALBUM() {
+    return '未分类';
+  }
+
+  // ---------- 相册事件绑定 ----------
+  function bindAlbum() {
+    const fileInput = $('#albumFileInput');
+    $('#albumUploadBtn')?.addEventListener('click', () => {
+      if (!state.album.loaded) { toast('相册数据还没加载好，请稍候', 'warn'); return; }
+      if (fileInput) fileInput.click();
+    });
+    fileInput?.addEventListener('change', () => {
+      const files = fileInput.files;
+      if (files && files.length) uploadAlbumFiles(files);
+      fileInput.value = '';
+    });
+
+    $('#albumNewBtn')?.addEventListener('click', openAlbumNew);
+    $('#albumNewCancel')?.addEventListener('click', closeAlbumNew);
+    $('#albumNewOk')?.addEventListener('click', createAlbum);
+    $('#albumNewName')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); createAlbum(); } });
+    $('#albumNewModal')?.addEventListener('click', (e) => { if (e.target === $('#albumNewModal')) closeAlbumNew(); });
+
+    // 分类筛选
+    $('#albumChips')?.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-album-chip]');
+      if (!b) return;
+      const name = b.getAttribute('data-album-chip');
+      if (name === albumSelected()) return;
+      state.album.filter = name;
+      storeSet(LS.albumFilter, name);
+      renderAlbum();
+      loadAlbumPhotos();
+    });
+
+    // 日期排序
+    const sortEl = $('#albumSort');
+    if (sortEl) {
+      sortEl.value = state.album.sort === 'asc' ? 'asc' : 'desc';
+      sortEl.addEventListener('change', () => {
+        state.album.sort = sortEl.value === 'asc' ? 'asc' : 'desc';
+        storeSet(LS.albumSort, state.album.sort);
+        loadAlbumPhotos();
+      });
+    }
+
+    // 网格：点图放大 / 编辑 / 删除
+    $('#albumGrid')?.addEventListener('click', (e) => {
+      const tile = e.target.closest('[data-photo-id]');
+      if (!tile) return;
+      const id = tile.getAttribute('data-photo-id');
+      const act = e.target.closest('[data-photo-act]');
+      if (act) {
+        e.stopPropagation();
+        if (act.getAttribute('data-photo-act') === 'edit') openAlbumEdit(id);
+        else deleteAlbumPhoto(id);
+        return;
+      }
+      openAlbumViewer(id);
+    });
+    $('#albumGrid')?.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const tile = e.target.closest('[data-photo-id]');
+      if (!tile) return;
+      e.preventDefault();
+      openAlbumViewer(tile.getAttribute('data-photo-id'));
+    });
+
+    // 最近上传
+    $('#albumRecent')?.addEventListener('click', (e) => {
+      const it = e.target.closest('[data-photo-id]');
+      if (it) openAlbumViewer(it.getAttribute('data-photo-id'));
+    });
+
+    // 查看器
+    $('#albumViewerClose')?.addEventListener('click', closeAlbumViewer);
+    $('#albumViewer')?.addEventListener('click', (e) => { if (e.target === $('#albumViewer')) closeAlbumViewer(); });
+    $('#albumViewerEdit')?.addEventListener('click', () => { if (state.album.viewerId) openAlbumEdit(state.album.viewerId); });
+    $('#albumViewerDel')?.addEventListener('click', () => { if (state.album.viewerId) deleteAlbumPhoto(state.album.viewerId); });
+    $('#albumViewerImg')?.addEventListener('error', () => {
+      if (state.album.viewerId) resignAlbumPhotos([state.album.viewerId]);
+    });
+
+    // 编辑弹窗
+    $('#albumEditCancel')?.addEventListener('click', closeAlbumEdit);
+    $('#albumEditSave')?.addEventListener('click', saveAlbumEdit);
+    $('#albumEditModal')?.addEventListener('click', (e) => { if (e.target === $('#albumEditModal')) closeAlbumEdit(); });
+
+    // Esc 关掉相册浮层（不干扰其它弹窗）
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      const viewer = $('#albumViewer');
+      if (viewer && !viewer.hidden) { closeAlbumViewer(); return; }
+      const edit = $('#albumEditModal');
+      if (edit && !edit.hidden) { closeAlbumEdit(); return; }
+      const nw = $('#albumNewModal');
+      if (nw && !nw.hidden) closeAlbumNew();
+    });
+  }
+
+  // ============================================================
   // 视图切换
   // ============================================================
-  const VIEW_KEYS = ['dashboard', 'today', 'calendar', 'tasks', 'plan', 'pomodoro', 'analytics', 'categories', 'settings', 'ai'];
+  const VIEW_KEYS = ['dashboard', 'today', 'calendar', 'tasks', 'plan', 'pomodoro', 'analytics', 'categories', 'album', 'settings', 'ai'];
 
   /* 刷新后回到上次停留的页面（存储不可用时自动回落首页，不报错） */
   function restoreView() {
@@ -408,7 +979,7 @@
       dashboard: 'viewDashboard', today: 'viewToday', calendar: 'viewCalendar',
       tasks: 'viewTasks', plan: 'viewPlan', pomodoro: 'viewPomodoro',
       analytics: 'viewAnalytics', categories: 'viewCategories',
-      settings: 'viewSettings', ai: 'viewAI'
+      settings: 'viewSettings', ai: 'viewAI', album: 'viewAlbum'
     };
     Object.entries(map).forEach(([k, id]) => {
       const el = document.getElementById(id);
@@ -436,6 +1007,7 @@
     else if (v === 'pomodoro') renderPomodoroStats();
     else if (v === 'analytics') renderAnalytics();
     else if (v === 'categories') renderCategories();
+    else if (v === 'album') loadAlbumData();
     else if (v === 'settings') renderSettings();
     else if (v === 'ai') scheduleAIVerify();
     updateNavBadges();
@@ -2431,6 +3003,7 @@
   function bind() {
     // 导航
     $$('.nav-item').forEach((btn) => btn.addEventListener('click', () => setView(btn.dataset.nav)));
+    bindAlbum();
     $('#menuBtn').addEventListener('click', openSidebar);
     $('#scrim').addEventListener('click', closeSidebar);
     $('#sidebarClose')?.addEventListener('click', closeSidebar);

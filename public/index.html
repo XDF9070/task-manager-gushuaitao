@@ -48,6 +48,8 @@
   <symbol id="i-repeat" viewBox="0 0 24 24"><path d="M17 2.5l3.5 3.5L17 9.5"></path><path d="M3.5 11V9a3 3 0 013-3h14"></path><path d="M7 21.5L3.5 18 7 14.5"></path><path d="M20.5 13v2a3 3 0 01-3 3h-14"></path></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.5v12"></path><path d="M7.5 11L12 15.5 16.5 11"></path><path d="M4 20h16"></path></symbol>
   <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4"></path><path d="M7.5 8.5L12 4l4.5 4.5"></path><path d="M4 20h16"></path></symbol>
+  <symbol id="i-photo" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3"></rect><circle cx="8.6" cy="10" r="1.7"></circle><path d="M3.6 17l4.6-4.3a2 2 0 012.8 0L15 17"></path><path d="M14.2 15.4l2-1.9a2 2 0 012.8 0l1.4 1.3"></path></symbol>
+  <symbol id="i-image-plus" viewBox="0 0 24 24"><path d="M20.5 13.5V7a3 3 0 00-3-3H5.5a3 3 0 00-3 3v10a3 3 0 003 3h8"></path><circle cx="8.2" cy="9" r="1.4"></circle><path d="M5 16l3.6-3.4a1.9 1.9 0 012.7 0L15 16"></path><path d="M18 15v6M15 18h6"></path></symbol>
   <symbol id="i-fire" viewBox="0 0 24 24"><path d="M12 2.5c3.5 4 6.5 6.8 6.5 10.5a6.5 6.5 0 11-13 0c0-2 1-3.8 2.5-5.2.3 1.6 1.2 2.6 2.3 2.9-.4-3 .6-6 1.7-8.2z"></path></symbol>
   <symbol id="i-subtask" viewBox="0 0 24 24"><path d="M4 6h7M4 12h7M4 18h7"></path><path d="M15 5.5l2 2 4-4"></path><path d="M15 17.5l2 2 4-4"></path></symbol>
   <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 9a6 6 0 10-12 0c0 5-2 6.5-2 6.5h16S18 14 18 9z"></path><path d="M10.3 19a2 2 0 003.4 0"></path></symbol>
@@ -76,6 +78,7 @@
       <button class="nav-item" data-nav="ai"><svg class="icon c-purple"><use href="#i-ai"/></svg><span>AI 任务助手</span></button>
       <button class="nav-item" data-nav="pomodoro"><svg class="icon c-orange"><use href="#i-pomodoro"/></svg><span>番茄钟</span></button>
       <button class="nav-item" data-nav="analytics"><svg class="icon c-green"><use href="#i-chart"/></svg><span>数据分析</span></button>
+      <button class="nav-item" data-nav="album"><svg class="icon c-teal"><use href="#i-photo"/></svg><span>我的相册</span></button>
       <button class="nav-item" data-nav="settings"><svg class="icon c-slate"><use href="#i-settings"/></svg><span>个性化设置</span></button>
 
       <div class="nav-divider"></div>
@@ -569,6 +572,78 @@
       </div>
     </section>
 
+    <!-- ========== 我的相册 ========== -->
+    <section class="view" id="viewAlbum" hidden>
+      <!-- 顶部标题条 -->
+      <div class="album-hero">
+        <div class="album-hero-text">
+          <h2>我的相册</h2>
+          <p>照片存放在私有存储里，只有登录后通过短时签名地址才能查看</p>
+        </div>
+        <div class="album-hero-acts">
+          <button class="btn-secondary" id="albumNewBtn"><svg class="icon"><use href="#i-plus"/></svg><span>新建相册</span></button>
+          <button class="btn-primary" id="albumUploadBtn"><svg class="icon"><use href="#i-upload"/></svg><span>上传照片</span></button>
+        </div>
+      </div>
+
+      <!-- 统计卡 -->
+      <div class="album-stats">
+        <div class="album-stat">
+          <span class="album-stat-label">照片总数</span>
+          <b class="album-stat-value" id="albumPhotoCount">0</b>
+          <span class="album-stat-sub">张</span>
+        </div>
+        <div class="album-stat">
+          <span class="album-stat-label">相册分类</span>
+          <b class="album-stat-value" id="albumCount">0</b>
+          <span class="album-stat-sub">个</span>
+        </div>
+        <div class="album-stat">
+          <span class="album-stat-label">最近上传</span>
+          <b class="album-stat-value album-stat-value-sm" id="albumLatest">—</b>
+        </div>
+      </div>
+
+      <!-- 照片网格 -->
+      <div class="card album-card">
+        <div class="card-head album-card-head">
+          <h3 id="albumGridTitle">全部照片</h3>
+          <div class="album-toolbar">
+            <div class="album-chips" id="albumChips"></div>
+            <select class="album-sort" id="albumSort" aria-label="排序方式">
+              <option value="desc">最新上传优先</option>
+              <option value="asc">最早上传优先</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="albumBanner" class="db-banner" hidden>
+          <p id="albumBannerText"></p>
+        </div>
+
+        <div class="album-grid" id="albumGrid"></div>
+
+        <div class="album-empty" id="albumEmpty" hidden>
+          <svg class="icon album-empty-icon"><use href="#i-photo"/></svg>
+          <b>相册还是空的</b>
+          <p>点右上角「上传照片」，支持 JPG / PNG / WebP，可一次选多张</p>
+        </div>
+
+        <div class="album-loading" id="albumLoading" hidden>
+          <span class="album-spinner" aria-hidden="true"></span>
+          <span>正在加载照片…</span>
+        </div>
+      </div>
+
+      <!-- 最近上传 -->
+      <div class="card album-recent-card" id="albumRecentCard" hidden>
+        <div class="card-head"><h3>最近上传</h3><span class="card-sub" id="albumRecentHint"></span></div>
+        <div class="album-recent" id="albumRecent"></div>
+      </div>
+
+      <input type="file" id="albumFileInput" accept="image/jpeg,image/png,image/webp" multiple hidden>
+    </section>
+
     <!-- ========== 系统设置 ========== -->
     <section class="view" id="viewSettings" hidden>
       <div class="settings-container">
@@ -733,6 +808,72 @@
       <button class="btn-danger" id="confirmOk">删除</button>
     </div>
   </div>
+</div>
+
+<!-- ========== 照片查看器 ========== -->
+<div class="modal-overlay album-viewer" id="albumViewer" hidden>
+  <div class="album-viewer-box">
+    <button class="album-viewer-close" id="albumViewerClose" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    <div class="album-viewer-stage"><img id="albumViewerImg" alt="照片预览"></div>
+    <div class="album-viewer-bar">
+      <div class="album-viewer-text">
+        <b id="albumViewerName">—</b>
+        <span id="albumViewerMeta"></span>
+        <p id="albumViewerDesc" hidden></p>
+      </div>
+      <div class="album-viewer-acts">
+        <button class="btn-secondary btn-sm" id="albumViewerEdit"><svg class="icon"><use href="#i-edit"/></svg><span>编辑</span></button>
+        <button class="btn-danger btn-sm" id="albumViewerDel"><svg class="icon"><use href="#i-trash"/></svg><span>删除</span></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ========== 新建相册 ========== -->
+<div class="modal-overlay" id="albumNewModal" hidden>
+  <div class="modal modal-sm">
+    <div class="modal-head"><h3>新建相册</h3></div>
+    <div class="modal-body">
+      <label class="field-label" for="albumNewName">相册名称</label>
+      <input type="text" class="input-text" id="albumNewName" maxlength="24" placeholder="例如：毕业旅行">
+      <p class="field-hint">最多 24 个字，不能包含 \ / : * ? &lt; &gt; |</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" id="albumNewCancel">取消</button>
+      <button class="btn-primary" id="albumNewOk">创建</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========== 编辑照片信息 ========== -->
+<div class="modal-overlay" id="albumEditModal" hidden>
+  <div class="modal">
+    <div class="modal-head"><h3>编辑照片信息</h3></div>
+    <div class="modal-body">
+      <label class="field-label" for="albumEditName">照片名称</label>
+      <input type="text" class="input-text" id="albumEditName" maxlength="80" placeholder="给这张照片起个名字">
+
+      <label class="field-label" for="albumEditAlbum">所属相册</label>
+      <select class="album-sort album-sort-wide" id="albumEditAlbum"></select>
+
+      <label class="field-label" for="albumEditDesc">备注</label>
+      <textarea class="input-textarea" id="albumEditDesc" rows="3" maxlength="200" placeholder="记录拍摄地点、心情或用途（最多 200 字）"></textarea>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" id="albumEditCancel">取消</button>
+      <button class="btn-primary" id="albumEditSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========== 上传进度 ========== -->
+<div class="album-progress" id="albumProgress" hidden>
+  <div class="album-progress-head">
+    <b id="albumProgressTitle">正在上传…</b>
+    <span id="albumProgressCount">0 / 0</span>
+  </div>
+  <div class="album-progress-track"><i id="albumProgressBar"></i></div>
+  <ul class="album-progress-list" id="albumProgressList"></ul>
 </div>
 
 <div class="toast-wrap" id="toastWrap"></div>

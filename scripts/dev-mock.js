@@ -164,27 +164,137 @@ window.addEventListener('load', function () {
 });
 `;
 
-/* 极简 PostgREST 替身：只实现本项目用到的 tasks 增删改查（内存，不落盘） */
+/* 极简 PostgREST + Storage 替身
+   · tasks / albums / photos 三类表在内存里增删改查
+   · Storage 只做上传/删除/签名/回源，签名 URL 用 mock token 直接回图片字节
+   · 绝不落盘、绝不连真库 */
 const DB = {
   tasks: [
     { id: 1, title: '内存任务 A', priority: '高', category: '工作', completed: false, status: 'todo', due_date: d(0), created_at: new Date().toISOString(), completed_at: null, repeat_type: 'none', repeat_until: null, series_id: null },
     { id: 2, title: '内存任务 B', priority: '中', category: '学习', completed: true, status: 'done', due_date: d(-1), created_at: new Date().toISOString(), completed_at: new Date().toISOString(), repeat_type: 'none', repeat_until: null, series_id: null }
   ],
+  albums: [],
+  photos: [],
   nextId: 3
 };
+
+const STORAGE = new Map();      // `${bucket}/${path}` → { buf, type, size }
+const BUCKET = 'photos';
 
 function parseFilters(search) {
   const out = [];
   for (const [k, v] of search.entries()) {
     if (['select', 'order', 'limit', 'offset', 'columns'].includes(k)) continue;
     const m = String(v).match(/^eq\.(.*)$/);
-    if (m) out.push([k, m[1]]);
+    if (m) { out.push([k, m[1]]); continue; }
+    const mi = String(v).match(/^in\.\((.*)\)$/);
+    if (mi) out.push([k, mi[1].split(',').map((x) => x.trim().replace(/^"|"$/g, ''))]);
   }
   return out;
 }
 
 function matchRows(rows, filters) {
-  return rows.filter((r) => filters.every(([k, v]) => String(r[k]) === String(v) || (k === 'id' && String(r.id) === String(v))));
+  return rows.filter((r) => filters.every(([k, v]) => (
+    Array.isArray(v) ? v.indexOf(String(r[k])) >= 0 : String(r[k]) === String(v)
+  )));
+}
+
+function applyOrder(rows, orderParam) {
+  if (!orderParam) return rows;
+  const [field, dir] = String(orderParam).split('.');
+  const asc = dir !== 'desc';
+  return rows.slice().sort((a, b) => {
+    const x = a[field], y = b[field];
+    if (x === y) return 0;
+    if (x == null) return asc ? -1 : 1;
+    if (y == null) return asc ? 1 : -1;
+    return (x > y ? 1 : -1) * (asc ? 1 : -1);
+  });
+}
+
+const uid = () => (require('crypto').randomUUID ? require('crypto').randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+
+function sendRaw(res, status, buf, type) {
+  res.writeHead(status, { 'Content-Type': type || 'application/octet-stream', 'Cache-Control': 'no-store' });
+  res.end(buf);
+}
+
+/* 签名：POST /storage/v1/object/sign/<bucket>            （批量 {expiresIn, paths}）
+        POST /storage/v1/object/sign/<bucket>/<path>     （单个）
+   返回的 signedURL 是相对路径，与真实 Supabase 一致，由 SDK 拼上 base URL。 */
+function handleSign(req, res, p) {
+  const rest = p.replace('/storage/v1/object/sign/', '');
+  const seg = rest.split('/');
+  const bucket = seg[0];
+  const singlePath = seg.length > 1 ? decodeURIComponent(seg.slice(1).join('/')) : '';
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    let body = {};
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch (_) {}
+
+    if (singlePath) {
+      if (!STORAGE.has(`${bucket}/${singlePath}`)) {
+        return sendJSON(res, { statusCode: '404', error: 'not_found', message: 'Object not found' }, 400);
+      }
+      return sendJSON(res, { signedURL: `/object/sign/${bucket}/${encodeURI(singlePath)}?token=mock` });
+    }
+
+    const paths = Array.isArray(body.paths) ? body.paths : [];
+    const out = paths.map((x) => (
+      STORAGE.has(`${bucket}/${x}`)
+        ? { path: x, signedURL: `/object/sign/${bucket}/${encodeURI(x)}?token=mock` }
+        : { path: x, error: 'not_found' }
+    ));
+    return sendJSON(res, out);
+  });
+}
+
+/* 存储对象：POST 上传 / DELETE 删除 / GET 回源 */
+function handleStorage(req, res, p) {
+  const rest = p.replace('/storage/v1/object/', '');
+  const seg = rest.split('/');
+  const bucket = seg[0];
+  const objectPath = seg.length > 1 ? decodeURIComponent(seg.slice(1).join('/')) : '';
+
+  if (req.method === 'POST' && objectPath) {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      STORAGE.set(`${bucket}/${objectPath}`, {
+        buf,
+        type: (req.headers['content-type'] || 'application/octet-stream').split(';')[0],
+        size: buf.length
+      });
+      sendJSON(res, { Key: `${bucket}/${objectPath}` }, 200);
+    });
+    return;
+  }
+
+  if (req.method === 'DELETE') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch (_) {}
+      const prefixes = Array.isArray(body.prefixes) ? body.prefixes : (objectPath ? [objectPath] : []);
+      prefixes.forEach((x) => STORAGE.delete(`${bucket}/${x}`));
+      sendJSON(res, prefixes.map((x) => ({ name: x })), 200);
+    });
+    return;
+  }
+
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    // 私有桶行为：没有签名 token 就不给读（真 Supabase 返回 400/403）
+    const token = new URL(req.url, 'http://localhost').searchParams.get('token');
+    if (!token) return sendRaw(res, 400, Buffer.from('invalid signature'), 'text/plain');
+    const hit = STORAGE.get(`${bucket}/${objectPath}`);
+    if (!hit) return sendRaw(res, 404, Buffer.from('not found'), 'text/plain');
+    return sendRaw(res, 200, hit.buf, hit.type);
+  }
+
+  return sendJSON(res, { error: 'unsupported' }, 400);
 }
 
 const server = http.createServer((req, res) => {
@@ -213,30 +323,46 @@ const server = http.createServer((req, res) => {
 
       if (req.method === 'GET') {
         const list = table in DB ? matchRows(rows, filters) : [];
-        return send(list);
+        return send(applyOrder(list, u.searchParams.get('order')));
       }
       if (req.method === 'POST') {
-        if (table !== 'tasks') return send([], 201);
+        if (!(table in DB)) return send([], 201);
         const items = Array.isArray(body) ? body : [body || {}];
+        // 模拟唯一约束（albums.album_name / photos.photo_path），便于验证 409 分支
+        const uniqField = table === 'albums' ? 'album_name' : table === 'photos' ? 'photo_path' : null;
+        if (uniqField) {
+          const dup = items.find((it) => DB[table].some((r) => r[uniqField] === it[uniqField]));
+          if (dup) {
+            return send({
+              code: '23505',
+              message: `duplicate key value violates unique constraint "${table}_${uniqField}_key"`,
+              details: null
+            }, 409);
+          }
+        }
         const added = items.map((it) => {
-          const row = Object.assign({ id: DB.nextId++, created_at: new Date().toISOString(), completed: false }, it);
-          DB.tasks.push(row);
+          const row = Object.assign(
+            { id: table === 'tasks' ? DB.nextId++ : uid(), created_at: new Date().toISOString() },
+            table === 'tasks' ? { completed: false } : {},
+            it
+          );
+          DB[table].push(row);
           return row;
         });
         return send(added, 201);
       }
       if (req.method === 'PATCH') {
-        if (table !== 'tasks') return send([], 200);
-        const target = matchRows(DB.tasks, filters);
+        if (!(table in DB)) return send([], 200);
+        const target = matchRows(DB[table], filters);
         target.forEach((row) => Object.assign(row, body || {}));
         return send(target);
       }
       if (req.method === 'DELETE') {
-        if (table !== 'tasks') return send(null, 204);
-        const target = matchRows(DB.tasks, filters);
+        if (!(table in DB)) return send(null, 204);
+        const target = matchRows(DB[table], filters);
         target.forEach((row) => {
-          const i = DB.tasks.indexOf(row);
-          if (i >= 0) DB.tasks.splice(i, 1);
+          const i = DB[table].indexOf(row);
+          if (i >= 0) DB[table].splice(i, 1);
         });
         return send(null, 204);
       }
@@ -244,6 +370,25 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
+
+  // ---------- Storage 替身 ----------
+  // 上传：POST /storage/v1/object/photos/<path>
+  if (p.startsWith('/storage/v1/object/sign/') && req.method !== 'GET' && req.method !== 'HEAD') {
+    return handleSign(req, res, p);
+  }
+  // 签名地址本身（GET）→ 直接回图片字节，模拟真实签名 URL 的下载行为
+  if (p.startsWith('/storage/v1/object/sign/') && (req.method === 'GET' || req.method === 'HEAD')) {
+    // 与真实 Supabase 一致：没有 token 的签名地址拒绝访问
+    const tk = new URL(req.url, 'http://localhost').searchParams.get('token');
+    if (!tk) return sendRaw(res, 400, Buffer.from('invalid signature'), 'text/plain');
+    const rest = p.replace('/storage/v1/object/sign/', '').split('/');
+    const b = rest[0];
+    const key = decodeURIComponent(rest.slice(1).join('/'));
+    const hit = STORAGE.get(`${b}/${key}`);
+    if (!hit) return sendRaw(res, 404, Buffer.from('expired or not found'), 'text/plain');
+    return sendRaw(res, 200, hit.buf, hit.type);
+  }
+  if (p.startsWith('/storage/v1/object/')) return handleStorage(req, res, p);
 
   if (p === '/__mock.js') {
     res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
