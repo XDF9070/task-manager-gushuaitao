@@ -17,6 +17,9 @@
 --   后端必须使用 SUPABASE_SERVICE_ROLE_KEY（service_role 绕过 RLS）。
 --   如果仍只配 anon key，执行本脚本后相册接口会「读取失败」，这是预期结果。
 --
+-- 执行前请先在 Storage 页面确认：没有名为 photos 的既有桶。
+--   若已存在且被外部链接引用，本脚本会把它改成 private，旧的公开链接会失效。
+--
 -- 使用方法：
 --   Supabase 控制台 → SQL Editor → New query → 粘贴全文 → Run
 --   看到 "Success. No rows returned" 即成功。可重复执行。
@@ -138,7 +141,18 @@ end $$;
 
 -- 兜底：即便日后有人给 anon 开了 objects 策略，也不授予 photos 桶的访问
 -- （policy 只是过滤，权限本身也要收掉）
-revoke all on storage.objects from anon;
+-- 注意：这是一条「全局」回收，作用范围不限于 photos 桶；当前项目没有任何依赖
+-- anon 直连 Storage 的功能，因此无副作用。若将来要新增公开桶，需单独授权。
+-- 用异常块包住：若执行账号对 storage.objects 无 owner 权限，只跳过这一句，
+-- 不会让前面已建好的表与桶整体回滚。
+do $$
+begin
+  execute 'revoke all on storage.objects from anon';
+  raise notice '已回收 anon 对 storage.objects 的权限';
+exception
+  when insufficient_privilege then
+    raise notice '跳过全局 revoke（账号权限不足）；桶已为 private 且无 anon 策略，匿名仍不可访问';
+end $$;
 
 -- ============================================================
 -- 六、让 PostgREST 立即刷新 schema 缓存
@@ -146,17 +160,11 @@ revoke all on storage.objects from anon;
 notify pgrst, 'reload schema';
 
 -- ============================================================
--- 七、自检（执行后可单独跑这一段确认结果）
+-- 七、自检（执行后跑 supabase/verify-v4-album.sql，全部只读）
+--   期望：
+--     · albums / photos 两表存在，且 rowsecurity = true
+--     · 两表的 anon 权限数量 = 0
+--     · storage.buckets 中 photos.public = false
+--     · 涉及 photos 的 anon 策略 = 0 条
 -- ============================================================
--- 1) 两张表是否就绪
--- select table_name from information_schema.tables
---  where table_schema = 'public' and table_name in ('albums','photos');
---
--- 2) bucket 是否私有
--- select id, name, public, file_size_limit, allowed_mime_types
---   from storage.buckets where id = 'photos';
---   -- 期望 public = false
---
--- 3) 是否还有匿名策略（期望 0 行）
--- select tablename, policyname, roles from pg_policies
---  where schemaname = 'public' and tablename in ('albums','photos');
+

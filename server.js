@@ -719,6 +719,36 @@ const PHOTO_CT_TO_EXT = {
 const PHOTO_EXT_TO_CT = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
 const ALBUM_NONE = '未分类';
 
+// ------------------------------------------------------------
+// 安全工具（相册专用）
+// ------------------------------------------------------------
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function isUuid(v) {
+  return typeof v === 'string' && UUID_RE.test(v);
+}
+
+// 数据库/存储的原始报错只进服务端日志，对外一律给固定文案：
+// 避免把表名、约束名、权限提示、桶内路径等内部结构回传给浏览器。
+function logAlbumErr(where, err) {
+  console.error('[album]', where, String((err && (err.message || err)) || '').slice(0, 300));
+}
+function failDb(res, message) {
+  return fail(res, 500, 'DB_ERROR', message || '数据库操作失败，请稍后重试');
+}
+function failStorage(res, message) {
+  return fail(res, 502, 'STORAGE_ERROR', message || '图片存储服务暂时不可用，请稍后重试');
+}
+
+// 相册名清洗：与 POST /api/albums 的字符黑名单保持一致。
+// 上传/改名走 query 或 JSON，必须过同一道清洗，避免绕过建册时的校验。
+function stripAlbumName(v, max) {
+  return String(v == null ? '' : v)
+    .replace(/[\\/:*?"<>|]/g, '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, max || 24);
+}
+
 // 只看文件头，不信任扩展名/浏览器报的 MIME
 function sniffImageExt(buf) {
   if (!buf || buf.length < 12) return null;
@@ -803,7 +833,7 @@ app.get('/api/albums', wrap(async (req, res) => {
 
   // 只取 album_name 一列统计张数，避免把整表（含描述）拉回来
   const { data: rows, error } = await supabase.from('photos').select('album_name');
-  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (error) { logAlbumErr('albums.count', error); return failDb(res, '相册列表读取失败，请稍后重试'); }
 
   const counts = new Map();
   (rows || []).forEach((r) => {
@@ -814,7 +844,7 @@ app.get('/api/albums', wrap(async (req, res) => {
   let albums = [];
   if (caps.tables.albums) {
     const { data, error: e2 } = await supabase.from('albums').select('*').order('created_at', { ascending: true });
-    if (e2) return fail(res, 500, 'DB_ERROR', e2.message);
+    if (e2) { logAlbumErr('albums.list', e2); return failDb(res, '相册列表读取失败，请稍后重试'); }
     albums = (data || []).map((a) => ({
       id: a.id, name: a.album_name, count: counts.get(a.album_name) || 0, createdAt: a.created_at, virtual: false
     }));
@@ -851,7 +881,8 @@ app.post('/api/albums', wrap(async (req, res) => {
     if (/duplicate|unique|already exists/i.test(String(error.message))) {
       return fail(res, 409, 'DUPLICATE_ALBUM', '同名相册已存在');
     }
-    return fail(res, 500, 'DB_ERROR', error.message);
+    logAlbumErr('albums.create', error);
+    return failDb(res, '新建相册失败，请稍后重试');
   }
   const a = data && data[0];
   res.json({ success: true, data: { id: a && a.id, name: a && a.album_name, count: 0, createdAt: a && a.created_at, virtual: false } });
@@ -861,21 +892,26 @@ app.post('/api/albums', wrap(async (req, res) => {
 app.delete('/api/albums/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.albums) return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库缺少 albums 表');
+  if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '相册不存在');
 
-  const { data: before } = await supabase.from('albums').select('album_name').eq('id', req.params.id).limit(1);
+  const { data: before, error: readErr } = await supabase.from('albums').select('album_name').eq('id', req.params.id).limit(1);
+  if (readErr) { logAlbumErr('albums.delete.read', readErr); return failDb(res, '删除相册失败，请稍后重试'); }
   if (!before || !before.length) return fail(res, 404, 'NOT_FOUND', '相册不存在');
   const name = before[0].album_name;
 
+  // 先把照片迁到「未分类」，迁移失败就中止：绝不能在照片没迁走时把相册行删掉，
+  // 否则会留下 album_id 已空、album_name 仍指向旧册的「幽灵分类」。
   let moved = 0;
   if (caps.tables.photos) {
-    const { data: affected } = await supabase.from('photos')
+    const { data: affected, error: moveErr } = await supabase.from('photos')
       .update({ album_name: ALBUM_NONE, album_id: null })
       .eq('album_name', name).select('id');
+    if (moveErr) { logAlbumErr('albums.delete.move', moveErr); return failDb(res, '相册内照片迁移失败，已取消删除'); }
     moved = affected ? affected.length : 0;
   }
 
   const { error } = await supabase.from('albums').delete().eq('id', req.params.id);
-  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (error) { logAlbumErr('albums.delete', error); return failDb(res, '删除相册失败，请稍后重试'); }
   res.json({ success: true, movedPhotos: moved, targetAlbum: ALBUM_NONE });
 }));
 
@@ -892,7 +928,7 @@ app.get('/api/photos', wrap(async (req, res) => {
   if (album && album !== '全部') q = q.eq('album_name', album);
 
   const { data, error } = await q;
-  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (error) { logAlbumErr('photos.list', error); return failDb(res, '照片列表读取失败，请稍后重试'); }
 
   const rows = data || [];
   const urlMap = await signPhotoPaths(rows.map((r) => r.photo_path));
@@ -932,7 +968,7 @@ app.post('/api/photos', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES +
   // 否则文件名里出现裸 % 会抛 URIError 变成 500（例如「进度100%.png」）
   const qs = (v) => (typeof v === 'string' ? v : '');
   const rawName = qs(req.query.name);
-  const albumName = cleanText(qs(req.query.album), 24) || ALBUM_NONE;
+  const albumName = stripAlbumName(qs(req.query.album), 24) || ALBUM_NONE;
   const desc = cleanText(qs(req.query.desc), 200);
   const photoName = safePhotoName(rawName, '未命名.' + sniffed);
 
@@ -956,7 +992,8 @@ app.post('/api/photos', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES +
     if (storageIsMissingBucket(upErr)) {
       return fail(res, 503, 'ALBUM_BUCKET_MISSING', `Storage 中还没有私有 bucket「${ALBUM_BUCKET}」，请先执行 supabase/migration-v4-album.sql`);
     }
-    return fail(res, 502, 'STORAGE_ERROR', '图片上传到 Storage 失败：' + upErr.message);
+    logAlbumErr('photos.upload.storage', upErr);
+    return failStorage(res, '图片上传失败，请稍后重试');
   }
 
   const albumRow = await ensureAlbumRow(albumName);
@@ -975,7 +1012,8 @@ app.post('/api/photos', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES +
     // 元数据写失败 → 回滚刚上传的文件，避免孤儿对象
     try { await supabase.storage.from(ALBUM_BUCKET).remove([objectPath]); } catch (_) {}
     if (/duplicate|unique/i.test(String(error.message))) return fail(res, 409, 'DUPLICATE_PATH', '该图片已存在，请重试');
-    return fail(res, 500, 'DB_ERROR', error.message);
+    logAlbumErr('photos.insert', error);
+    return failDb(res, '照片信息保存失败，请重试');
   }
 
   const urlMap = await signPhotoPaths([objectPath]);
@@ -987,7 +1025,7 @@ app.post('/api/photos/sign', wrap(async (req, res) => {
   if (!ids.length) return fail(res, 400, 'EMPTY_IDS', '没有需要刷新地址的照片');
 
   const { data, error } = await supabase.from('photos').select('id,photo_path').in('id', ids);
-  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (error) { logAlbumErr('photos.sign', error); return failDb(res, '刷新预览地址失败，请稍后重试'); }
 
   const urlMap = await signPhotoPaths((data || []).map((r) => r.photo_path));
   res.json({
@@ -1010,15 +1048,16 @@ app.patch('/api/photos/:id', wrap(async (req, res) => {
   }
   if (body.description !== undefined) patch.description = cleanText(body.description, 200) || null;
   if (body.album_name !== undefined) {
-    const a = cleanText(body.album_name, 24) || ALBUM_NONE;
+    const a = stripAlbumName(body.album_name, 24) || ALBUM_NONE;
     patch.album_name = a;
     const albumRow = await ensureAlbumRow(a);
     patch.album_id = albumRow ? albumRow.id : null;
   }
   if (!Object.keys(patch).length) return fail(res, 400, 'EMPTY_PATCH', '没有需要修改的字段');
+  if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '照片不存在');
 
   const { data, error } = await supabase.from('photos').update(patch).eq('id', req.params.id).select();
-  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (error) { logAlbumErr('photos.patch', error); return failDb(res, '保存照片信息失败，请稍后重试'); }
   if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '照片不存在');
 
   const urlMap = await signPhotoPaths([data[0].photo_path]);
@@ -1029,8 +1068,9 @@ app.delete('/api/photos/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.photos) return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库尚未执行相册迁移');
 
+  if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '照片不存在');
   const { data, error } = await supabase.from('photos').select('id,photo_path').eq('id', req.params.id).limit(1);
-  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (error) { logAlbumErr('photos.delete.read', error); return failDb(res, '删除照片失败，请稍后重试'); }
   if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '照片不存在');
 
   const objectPath = data[0].photo_path;
@@ -1041,14 +1081,15 @@ app.delete('/api/photos/:id', wrap(async (req, res) => {
   let storageError = null;
   try {
     const r = await supabase.storage.from(ALBUM_BUCKET).remove([objectPath]);
-    if (r && r.error) storageError = r.error.message;
+    if (r && r.error) { logAlbumErr('photos.delete.storage', r.error); storageError = '存储对象删除失败（详情见服务端日志）'; }
     else storageDeleted = true;
   } catch (e) {
-    storageError = e && e.message;
+    logAlbumErr('photos.delete.storage', e);
+    storageError = '存储对象删除失败（详情见服务端日志）';
   }
 
   const { error: delErr } = await supabase.from('photos').delete().eq('id', req.params.id);
-  if (delErr) return fail(res, 500, 'DB_ERROR', delErr.message);
+  if (delErr) { logAlbumErr('photos.delete', delErr); return failDb(res, '删除照片失败，请稍后重试'); }
 
   res.json({ success: true, storageDeleted, storageError });
 }));
