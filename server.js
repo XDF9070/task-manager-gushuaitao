@@ -1485,6 +1485,148 @@ app.post('/api/ai/chat', wrap(async (req, res) => {
   }
 }));
 
+// ------------------------------------------------------------
+// POST /api/ai/plan  { message }
+//   把一句自然语言需求拆成「结构化任务清单」，供前端一键写入 tasks
+//   与 /api/ai/chat 相互独立：chat 的入参/返回结构保持原样，不受影响
+// ------------------------------------------------------------
+const AI_PLAN_MAX = 8;
+
+// 模型偶尔会裹 ```json 或加解释文字，这里做容错解析 + 字段清洗
+function normalizeAiPlan(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+
+  const cleaned = text.replace(/^```(?:json)?/i, '').replace(/```\s*$/, '').trim();
+  let obj = null;
+  try {
+    obj = JSON.parse(cleaned);
+  } catch (_) {
+    const s = cleaned.indexOf('{');
+    const e = cleaned.lastIndexOf('}');
+    if (s >= 0 && e > s) {
+      try { obj = JSON.parse(cleaned.slice(s, e + 1)); } catch (_2) { obj = null; }
+    }
+  }
+  if (!obj) return [];
+
+  const list = Array.isArray(obj) ? obj : (Array.isArray(obj.tasks) ? obj.tasks : []);
+  const seen = new Set();
+  const out = [];
+
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const title = cleanText(item.title || item.name || '', 120).replace(/^\s*\d+[.、)]\s*/, '');
+    if (!title) continue;
+    const key = title.toLowerCase();
+    if (seen.has(key)) continue;           // 同一批内按标题去重
+    seen.add(key);
+
+    const rawP = String(item.priority || '').trim();
+    const priority = PRIORITIES.includes(rawP) ? rawP : '中';
+
+    const rawD = String(item.due_date || item.dueDate || '').trim();
+    const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(rawD) && isDate(rawD) ? rawD : null;
+
+    out.push({
+      title,
+      priority,
+      dueDate,
+      description: cleanText(item.description || item.note || '', 200)
+    });
+    if (out.length >= AI_PLAN_MAX) break;
+  }
+  return out;
+}
+
+app.post('/api/ai/plan', wrap(async (req, res) => {
+  if (!AI_READY) {
+    return fail(res, 503, 'NO_AI_KEY', '服务端未配置 AI_API_KEY，AI 助手暂不可用', { configured: false });
+  }
+
+  const message = cleanText((req.body || {}).message, 500);
+  if (!message) return fail(res, 400, 'INVALID_MESSAGE', '请先输入你的需求，例如「帮我安排明天的学习任务」');
+
+  const today = todayStr();
+  const sys = [
+    '你是任务拆解助手，把用户的一句话需求拆成 1~5 条可执行任务。',
+    '只输出 JSON，不要任何解释文字，格式严格为：',
+    '{"tasks":[{"title":"任务标题","priority":"高|中|低","due_date":"YYYY-MM-DD 或 null","description":"一句话补充"}]}',
+    `今天是 ${today}。遇到「明天」「后天」「本周五」这类相对日期必须换算成具体日期；无法确定就填 null。`,
+    'priority 只能是 高、中、低 三者之一；标题不超过 30 字，不要带序号前缀。'
+  ].join('\n');
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), AI_TIMEOUT_MS);
+
+  try {
+    const r = await fetch(`${AI_API_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${AI_API_KEY}`
+      },
+      body: JSON.stringify({
+        model: AI_MODEL,
+        messages: [
+          { role: 'system', content: sys },
+          { role: 'user', content: message }
+        ],
+        temperature: 0.2,
+        max_tokens: 900,
+        response_format: { type: 'json_object' }
+      }),
+      signal: ctrl.signal
+    });
+
+    const text = await r.text();
+    if (!r.ok) {
+      console.error(`[ai/plan] 上游 ${r.status}:`, redact(text).slice(0, 200));
+      if (r.status === 401 || r.status === 403) {
+        markAiBad('AI_AUTH_FAILED', `API Key 无效或已过期（HTTP ${r.status}）`);
+        return fail(res, 502, 'AI_AUTH_FAILED',
+          `AI 服务鉴权失败（HTTP ${r.status}），请管理员检查 AI_API_KEY`, { upstreamStatus: r.status });
+      }
+      if (r.status === 402) {
+        markAiBad('AI_QUOTA', 'AI 账户余额不足（HTTP 402）');
+        return fail(res, 502, 'AI_QUOTA', 'AI 服务账户余额不足，请管理员充值后重试', { upstreamStatus: 402 });
+      }
+      if (r.status === 429) {
+        markAiBad('AI_RATE_LIMIT', '请求过于频繁（HTTP 429）');
+        return fail(res, 502, 'AI_RATE_LIMIT', 'AI 服务限流，请稍后再试', { upstreamStatus: 429 });
+      }
+      markAiBad('AI_UPSTREAM_ERROR', `AI 服务返回 HTTP ${r.status}`);
+      return fail(res, 502, 'AI_UPSTREAM_ERROR', `调用 AI 接口失败（HTTP ${r.status}）`, { upstreamStatus: r.status });
+    }
+
+    const json = JSON.parse(text);
+    const raw = json.choices && json.choices[0] && json.choices[0].message
+      ? json.choices[0].message.content
+      : '';
+
+    const tasks = normalizeAiPlan(raw);
+    if (!tasks.length) {
+      markAiBad('AI_BAD_JSON', 'AI 未返回可解析的任务列表');
+      return fail(res, 502, 'AI_BAD_JSON', 'AI 这次没给出有效任务清单，换个说法再试一次');
+    }
+
+    markAiOk();
+    res.json({ success: true, tasks, model: AI_MODEL });
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      console.error(`[ai/plan] 请求超时（${AI_TIMEOUT_MS}ms）`);
+      markAiBad('AI_TIMEOUT', `AI 服务响应超时（${Math.round(AI_TIMEOUT_MS / 1000)} 秒）`);
+      return fail(res, 504, 'AI_TIMEOUT',
+        `AI 服务响应超时（${Math.round(AI_TIMEOUT_MS / 1000)} 秒），请稍后重试`);
+    }
+    console.error('[ai/plan] 请求失败：', redact(err.message).slice(0, 200));
+    markAiBad('AI_NETWORK_ERROR', '无法连接 AI 服务，请检查服务器网络');
+    return fail(res, 502, 'AI_NETWORK_ERROR', '无法连接 AI 服务，请检查服务器网络');
+  } finally {
+    clearTimeout(timer);
+  }
+}));
+
 // ============================================================
 // 元信息 / 健康检查 / 诊断
 // ============================================================

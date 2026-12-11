@@ -538,6 +538,15 @@
             <input type="text" id="aiInput" placeholder="输入你的问题...">
             <button class="btn-primary" id="aiSend" aria-label="发送"><svg class="icon"><use href="#i-send"/></svg></button>
           </div>
+          <!-- AI 拆解成任务：预览 + 勾选 + 一键写入 tasks -->
+          <div class="ai-plan-bar">
+            <button class="ai-plan-btn" id="aiPlanBtn" type="button">
+              <svg class="icon"><use href="#i-spark"/></svg>
+              <span id="aiPlanBtnText">把需求拆成任务</span>
+            </button>
+            <span class="ai-plan-hint" id="aiPlanHint">先在上面的输入框写清需求，再点这里生成可写入的任务清单</span>
+          </div>
+          <div class="ai-plan-preview" id="aiPlanPreview" hidden></div>
         </div>
         <div class="card ai-config-card" id="aiConfigCard">
           <h3>AI 服务状态</h3>

@@ -4132,3 +4132,113 @@ body::before {
 @media (prefers-reduced-motion: reduce) {
   body::before { transform: none; }
 }
+
+/* ============================================================
+   AI 拆解成任务（新增，仅作用于 #viewAI 内新增元素）
+   ============================================================ */
+.ai-plan-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 0 0;
+}
+
+.ai-plan-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-2);
+  border-radius: 11px;
+  background: var(--primary-soft);
+  color: var(--primary-deep);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .2s, color .2s, border-color .2s, opacity .2s;
+}
+
+.ai-plan-btn:hover:not(:disabled) {
+  background: var(--primary);
+  color: #fff;
+  border-color: transparent;
+}
+
+.ai-plan-btn:disabled { opacity: .6; cursor: not-allowed; }
+.ai-plan-btn .icon { width: 16px; height: 16px; }
+.ai-plan-hint { font-size: 12px; color: var(--text-3); }
+
+.ai-plan-preview {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-2);
+}
+
+.plan-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  margin-bottom: 9px;
+}
+
+.plan-tip { font-size: 12px; color: var(--text-3); }
+
+.plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.plan-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--card);
+}
+
+.plan-item.off { opacity: .45; }
+.plan-check input { width: 15px; height: 15px; accent-color: var(--primary); cursor: pointer; }
+
+.plan-title {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  border-bottom: 1px dashed transparent;
+  background: transparent;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.plan-title:focus { outline: none; border-bottom-color: var(--primary-light); }
+
+.plan-meta { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+
+.plan-pri {
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.plan-pri.high { background: var(--danger-soft); color: var(--danger); }
+.plan-pri.mid  { background: var(--warning-soft); color: var(--warning); }
+.plan-pri.low  { background: var(--success-soft); color: var(--success); }
+
+.plan-due { font-size: 11px; color: var(--text-3); }
+.plan-actions { display: flex; gap: 8px; margin-top: 11px; }
+.plan-actions .btn-primary,
+.plan-actions .btn-secondary { padding: 7px 14px; font-size: 13px; }

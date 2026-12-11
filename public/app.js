@@ -24,6 +24,7 @@
     import: '/api/import',
     aiStatus: '/api/ai/status',
     aiChat: '/api/ai/chat',
+    aiPlan: '/api/ai/plan',
     albums: '/api/albums',
     photos: '/api/photos',
     photoSign: '/api/photos/sign'
@@ -85,6 +86,9 @@
     heat: null,
     pomStats: { today: 0, total: 0, minutesToday: 0, daily: [] },
     aiInfo: { configured: false },
+    aiPlan: null,        // AI 拆解出的任务清单（待确认写入）
+    aiPlanBusy: false,   // 防重复点击：生成中 / 写入中
+    lastUserMsg: '',     // 最近一次用户输入，供「拆成任务」复用
     view: 'dashboard',
     dashTab: 'all',
     dashRange: 7,
@@ -2961,6 +2965,7 @@
     const input = $('#aiInput');
     const text = input.value.trim();
     if (!text) return;
+    state.lastUserMsg = text;
     addAIMessage(text, true);
     input.value = '';
 
@@ -2978,6 +2983,137 @@
       // 让顶部状态条立刻反映真实情况（鉴权失败/超时/网络异常）
       updateAIStatus(false);
     }
+  }
+
+  // ============================================================
+  // AI 拆解成任务（新增；与上面的对话流程互不影响）
+  // ============================================================
+  async function requestAiPlan() {
+    if (state.aiPlanBusy) return;
+
+    const msg = (state.lastUserMsg || ($('#aiInput') && $('#aiInput').value) || '').trim();
+    if (!msg) {
+      toast('先在输入框里写清需求，例如「帮我安排明天的学习任务」', 'warn');
+      return;
+    }
+
+    state.aiPlanBusy = true;
+    const btn = $('#aiPlanBtn');
+    const btnText = $('#aiPlanBtnText');
+    if (btn) btn.disabled = true;
+    if (btnText) btnText.textContent = '正在拆解…';
+
+    try {
+      const res = await postJSON(API.aiPlan, { message: msg });
+      state.aiPlan = (res.tasks || []).map((t) => ({ ...t, checked: true }));
+      renderAiPlan();
+      toast('已拆出 ' + state.aiPlan.length + ' 条任务，确认后写入', 'ok');
+    } catch (err) {
+      toast(aiErrorText(err), 'err');
+      updateAIStatus(false);
+    } finally {
+      state.aiPlanBusy = false;
+      if (btn) btn.disabled = false;
+      if (btnText) btnText.textContent = '把需求拆成任务';
+    }
+  }
+
+  function renderAiPlan() {
+    const box = $('#aiPlanPreview');
+    if (!box) return;
+    const items = state.aiPlan || [];
+    if (!items.length) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+
+    const priCls = (p) => (p === '高' ? 'high' : (p === '低' ? 'low' : 'mid'));
+
+    box.hidden = false;
+    box.innerHTML =
+      '<div class="plan-head"><b>待写入的任务（' + items.length + '）</b>' +
+      '<span class="plan-tip">取消勾选可跳过，标题可直接修改</span></div>' +
+      '<ul class="plan-list">' +
+      items.map((t, i) =>
+        '<li class="plan-item' + (t.checked ? '' : ' off') + '" data-i="' + i + '">' +
+        '<label class="plan-check"><input type="checkbox" data-plan-check="' + i + '"' +
+        (t.checked ? ' checked' : '') + '></label>' +
+        '<input class="plan-title" data-plan-title="' + i + '" maxlength="120" value="' +
+        esc(String(t.title || '')).replace(/"/g, '&quot;') + '">' +
+        '<span class="plan-meta">' +
+        '<span class="plan-pri ' + priCls(t.priority) + '">' + esc(t.priority || '中') + '</span>' +
+        '<span class="plan-due">' + (t.dueDate ? fmtDate(t.dueDate) : '无日期') + '</span>' +
+        '</span></li>'
+      ).join('') +
+      '</ul>' +
+      '<div class="plan-actions">' +
+      '<button class="btn-primary" id="aiPlanCommit">写入任务清单</button>' +
+      '<button class="btn-secondary" id="aiPlanCancel">取消</button>' +
+      '</div>';
+
+    box.querySelectorAll('[data-plan-check]').forEach((el) => {
+      el.addEventListener('change', () => {
+        const i = Number(el.dataset.planCheck);
+        if (!state.aiPlan[i]) return;
+        state.aiPlan[i].checked = el.checked;
+        el.closest('.plan-item').classList.toggle('off', !el.checked);
+      });
+    });
+    box.querySelectorAll('[data-plan-title]').forEach((el) => {
+      el.addEventListener('input', () => {
+        const i = Number(el.dataset.planTitle);
+        if (state.aiPlan[i]) state.aiPlan[i].title = el.value;
+      });
+    });
+    const cBtn = $('#aiPlanCommit');
+    if (cBtn) cBtn.addEventListener('click', commitAiPlan);
+    const xBtn = $('#aiPlanCancel');
+    if (xBtn) xBtn.addEventListener('click', () => { state.aiPlan = null; renderAiPlan(); });
+  }
+
+  async function commitAiPlan() {
+    if (state.aiPlanBusy) return;                       // 防重复点击
+    const picked = (state.aiPlan || []).filter((t) => t.checked && String(t.title || '').trim());
+    if (!picked.length) {
+      toast('请至少勾选一条任务', 'warn');
+      return;
+    }
+
+    state.aiPlanBusy = true;
+    const btn = $('#aiPlanCommit');
+    if (btn) { btn.disabled = true; btn.textContent = '写入中…'; }
+
+    const exists = new Set((state.tasks || []).map((t) => String(t.title || '').trim()));
+    let okCount = 0, skipCount = 0, failCount = 0;
+
+    for (const t of picked) {
+      const title = String(t.title).trim();
+      if (exists.has(title)) { skipCount++; continue; }  // 同标题已存在则跳过，避免重复建任务
+      try {
+        await postJSON(API.tasks, {
+          title,
+          priority: t.priority || '中',
+          dueDate: t.dueDate || null
+        });
+        exists.add(title);
+        okCount++;
+      } catch (_) {
+        failCount++;
+      }
+    }
+
+    await loadTasks(true);
+    state.aiPlan = null;
+    state.aiPlanBusy = false;
+    renderAiPlan();
+
+    const parts = [];
+    if (okCount) parts.push('已写入 ' + okCount + ' 条');
+    if (skipCount) parts.push('跳过重复 ' + skipCount + ' 条');
+    if (failCount) parts.push('失败 ' + failCount + ' 条');
+    toast(parts.join('，') || '没有写入任何任务', failCount ? 'warn' : 'ok');
+    if (okCount) setView('tasks');
   }
 
   // ============================================================
@@ -3345,6 +3481,7 @@
 
     // AI
     $('#aiSend')?.addEventListener('click', sendAIMessage);
+    $('#aiPlanBtn')?.addEventListener('click', requestAiPlan);
     $('#aiInput')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendAIMessage(); });
 
     // 设置
