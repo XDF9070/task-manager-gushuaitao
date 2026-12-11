@@ -725,6 +725,13 @@
             <input type="file" id="bmImportFile" accept="application/json,.json" hidden>
           </div>
         </div>
+        <div class="bm-date-bar">
+          <label class="bm-date-field" for="bmDateFilter">
+            <svg class="icon"><use href="#i-calendar"/></svg>
+            <input type="date" id="bmDateFilter" aria-label="按日期查看记录">
+          </label>
+          <button class="btn-secondary bm-date-clear" id="bmDateClear" type="button" hidden>显示全部</button>
+        </div>
         <div class="bm-list" id="bmList"></div>
       </div>
     </section>

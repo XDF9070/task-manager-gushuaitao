@@ -4352,6 +4352,43 @@ body::before {
 .bm-list-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .bm-count { font-size: 12px; color: var(--text-3); }
 
+.bm-date-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.bm-date-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-2);
+  color: var(--text-3);
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.bm-date-field .icon { width: 15px; height: 15px; flex: 0 0 auto; }
+.bm-date-field input[type="date"] {
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  padding: 0;
+  min-width: 0;
+  width: 132px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.bm-date-field input[type="date"]:focus { outline: none; }
+.bm-date-field:focus-within { border-color: var(--primary); }
+.bm-date-clear { padding: 6px 10px; font-size: 12.5px; }
+
 .bm-list { display: flex; flex-direction: column; gap: 6px; }
 
 .bm-row {
@@ -4467,6 +4504,9 @@ body::before {
   .bm-row-main { flex: 1 1 100%; }
   .bm-row-acts { width: 100%; justify-content: flex-end; }
   .bm-list-tools { width: 100%; justify-content: space-between; }
+  .bm-date-bar { width: 100%; }
+  .bm-date-field { flex: 1 1 auto; }
+  .bm-date-field input[type="date"] { width: 100%; }
   .bm-chart-head { align-items: flex-start; flex-direction: column; }
   .bm-seg { width: 100%; }
   .bm-seg .seg-btn { flex: 1 1 auto; text-align: center; }

@@ -126,6 +126,7 @@
       latest: null,
       range: localStorage.getItem(LS.bmRange) || '30',
       metric: localStorage.getItem(LS.bmMetric) || 'weight_kg',
+      dateFilter: '',
       sheetOpen: false,
       editingId: null,
       submitting: false,
@@ -1301,6 +1302,21 @@
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
+  // 本地日期键（YYYY-MM-DD），用于「按日期查看」筛选
+  function bmLocalDate(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  // 当前筛选条件下的记录；未选日期时返回全部
+  function bmFiltered() {
+    const q = state.body.dateFilter;
+    if (!q) return state.body.records;
+    return state.body.records.filter((r) => bmLocalDate(r.measured_at) === q);
+  }
+
   function bmToInput(iso) {
     const d = iso ? new Date(iso) : new Date();
     const p = (n) => String(n).padStart(2, '0');
@@ -1364,7 +1380,15 @@
     renderBodyChart();
     renderBodyList();
     const count = $('#bmCount');
-    if (count) count.textContent = `${state.body.records.length} 条`;
+    if (count) {
+      const total = state.body.records.length;
+      const shown = bmFiltered().length;
+      count.textContent = state.body.dateFilter ? `${shown} / ${total} 条` : `${total} 条`;
+    }
+    const dateEl = $('#bmDateFilter');
+    if (dateEl && dateEl.value !== state.body.dateFilter) dateEl.value = state.body.dateFilter;
+    const clearBtn = $('#bmDateClear');
+    if (clearBtn) clearBtn.hidden = !state.body.dateFilter;
     $$('#bmMetric .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.metric === state.body.metric));
     $$('#bmRange .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.range === state.body.range));
   }
@@ -1517,8 +1541,14 @@
       return;
     }
 
+    const rows = bmFiltered();
+    if (!rows.length) {
+      box.innerHTML = `<p class="bm-empty-inline">${esc(state.body.dateFilter)} 这一天没有测量记录，换一天或点「显示全部」。</p>`;
+      return;
+    }
+
     // 已按 measured_at 倒序返回
-    box.innerHTML = state.body.records.map((r) => {
+    box.innerHTML = rows.map((r) => {
       const cells = BM_ORDER
         .filter((k) => r[k] !== null && r[k] !== undefined)
         .map((k) => {
@@ -1737,6 +1767,29 @@
         localStorage.setItem(LS.bmRange, state.body.range);
         renderBodyChart();
         $$('#bmRange .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    }
+
+    const dateEl = $('#bmDateFilter');
+    if (dateEl) {
+      dateEl.addEventListener('change', () => {
+        state.body.dateFilter = dateEl.value || '';
+        renderBodyView();
+      });
+      // 用户点日期框自带的小叉清除时，回到全部
+      dateEl.addEventListener('input', () => {
+        if (!dateEl.value && state.body.dateFilter) {
+          state.body.dateFilter = '';
+          renderBodyView();
+        }
+      });
+    }
+
+    const dateClear = $('#bmDateClear');
+    if (dateClear) {
+      dateClear.addEventListener('click', () => {
+        state.body.dateFilter = '';
+        renderBodyView();
       });
     }
 
