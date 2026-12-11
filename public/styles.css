@@ -4081,9 +4081,13 @@ body {
 
 /* ============================================================
    页面背景图（本地静态资源，不外链、不进 Storage）
-   · 固定定位的伪元素承载图片，单独虚化，不影响正文与卡片
+   · 固定定位的伪元素承载图片，不做整体虚化，保留原图清晰度
    · 图片地址集中在 --app-bg，换图只改这一行
      （换成新壁纸：把文件放到 public/assets/，把下面 url 改成新文件名即可）
+   · 清晰版改造说明：
+     原实现用 filter: blur(7px) 整体虚化 + 0.44~0.72 白蒙版，导致"图看不见、一片雾"。
+     现改为：不虚化，仅用线性蒙版压亮度，既看清图也不影响文字阅读。
+     若觉得图太抢眼，把下列 rgba 白色/黑色值整体 +0.10 即可；想更透则 -0.10。
    ============================================================ */
 :root {
   --app-bg: url("/assets/bg.jpg");
@@ -4094,17 +4098,16 @@ body { background-color: var(--bg); }
 body::before {
   content: "";
   position: fixed;              /* 固定层：滚动时背景不动，不重复、不闪 */
-  inset: -28px;                 /* 留出余量，虚化后边缘不会透出浅色缝 */
+  inset: 0;                     /* 不再需要模糊余量 */
   z-index: -1;
   pointer-events: none;
   background-image:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.44) 0%, rgba(247, 247, 252, 0.60) 55%, rgba(247, 247, 252, 0.72) 100%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.26) 0%, rgba(247, 247, 252, 0.40) 55%, rgba(247, 247, 252, 0.46) 100%),
     var(--app-bg);
   background-position: center center, center 30%;
   background-size: cover, cover;             /* cover 等比铺满，不拉伸变形 */
   background-repeat: no-repeat, no-repeat;
-  filter: blur(7px) saturate(1.02);
-  transform: scale(1.03);
+  filter: saturate(1.04);       /* 只提色，不虚化 */
 }
 
 /* 主内容区原本是不透明的 --bg，这里让出来才能看到背景；卡片仍为纯白，对比度不变 */
@@ -4112,25 +4115,19 @@ body::before {
 
 [data-theme="dark"] body::before {
   background-image:
-    linear-gradient(180deg, rgba(18, 16, 32, 0.74) 0%, rgba(13, 11, 22, 0.86) 58%, rgba(13, 11, 22, 0.90) 100%),
+    linear-gradient(180deg, rgba(18, 16, 32, 0.58) 0%, rgba(13, 11, 22, 0.72) 58%, rgba(13, 11, 22, 0.78) 100%),
     var(--app-bg);
-  filter: blur(8px) saturate(0.95) brightness(0.92);
+  filter: saturate(1.04);
 }
 
-/* 窄屏：图片细节更抢眼，蒙版加重，避免正文发花 */
+/* 窄屏：图片细节更抢眼，蒙版略加重，避免正文发花 */
 @media (max-width: 900px) {
   body::before {
-    inset: -20px;
     background-image:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.46) 0%, rgba(247, 247, 252, 0.62) 60%, rgba(247, 247, 252, 0.74) 100%),
+      linear-gradient(180deg, rgba(255, 255, 255, 0.32) 0%, rgba(247, 247, 252, 0.46) 60%, rgba(247, 247, 252, 0.52) 100%),
       var(--app-bg);
-    filter: blur(8px) saturate(1);
+    filter: saturate(1.02);
   }
-}
-
-/* 减弱动效偏好下也保持稳定（固定层不参与滚动） */
-@media (prefers-reduced-motion: reduce) {
-  body::before { transform: none; }
 }
 
 /* ============================================================
