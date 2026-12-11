@@ -4131,6 +4131,42 @@ body::before {
 }
 
 /* ============================================================
+   背景让位：把番茄钟内容压到页面底部，露出背景图中央的动漫人脸
+   · 只改纵向排布，卡片尺寸、圆环、按钮与所有交互一律不动
+   · 原来两张卡片居中排在 y87~626，正好压在人脸（y120~490）上
+   ============================================================ */
+#viewPomodoro:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;      /* 内容靠下 */
+}
+
+#viewPomodoro .pomodoro-container { width: 100%; }
+
+/* 常见笔记本高度（1080 屏减掉浏览器与任务栏 ≈ 900~1000）卡片偏高会切到下巴，
+   这里等比压缩圆环与间距，保证人脸完整露出；只改尺寸，不改任何逻辑 */
+@media (max-height: 1000px) {
+  #viewPomodoro .pomodoro-circle {
+    width: 196px;
+    height: 196px;
+    margin-bottom: 12px;
+  }
+  #viewPomodoro .pomodoro-time b { font-size: 40px; }
+  #viewPomodoro .pomodoro-controls { margin-bottom: 14px; }
+}
+
+/* 极矮视口（<700）退回居中，避免内容超高时顶部被切掉 */
+@media (max-height: 700px) {
+  #viewPomodoro:not([hidden]) { justify-content: center; }
+}
+
+/* 其余页面：顶部多留一点背景，首行卡片不紧贴顶栏
+   仅桌面端生效，移动端内边距维持原样 */
+@media (min-width: 901px) {
+  .view { padding-top: 30px; }
+}
+
+/* ============================================================
    AI 拆解成任务（新增，仅作用于 #viewAI 内新增元素）
    ============================================================ */
 .ai-plan-bar {
