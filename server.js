@@ -1603,6 +1603,322 @@ app.get('/api/diag', async (req, res) => {
 });
 
 // ============================================================
+// 健身中心 · 身体数据（第五阶段）
+// ------------------------------------------------------------
+// 数据来源约定：
+//   第一阶段只写 manual（用户手动录入），接口不会伪造其它来源。
+//   ant_fortune / health_connect / device_sync 仅作为字段预留，
+//   本次不实现任何自动同步，也不尝试调用未公开的接口。
+//
+// 路由顺序说明：
+//   export.* / import 必须注册在 /:id 之前，否则会被当成 id 吃掉。
+// ============================================================
+
+// 数值字段：[列名, 最小值, 最大值, 小数位]
+const BODY_NUM_FIELDS = [
+  ['weight_kg', 0.1, 500, 2],
+  ['bmi', 0.1, 100, 1],
+  ['body_fat_percent', 0, 100, 2],
+  ['fat_mass_kg', 0, 500, 2],
+  ['muscle_mass_kg', 0, 500, 2],
+  ['skeletal_muscle_kg', 0, 500, 2],
+  ['water_percent', 0, 100, 2],
+  ['bone_mass_kg', 0, 100, 2],
+  ['basal_metabolism', 1, 20000, 0],
+  ['visceral_fat_level', 0, 60, 0],
+  ['protein_percent', 0, 100, 2]
+];
+
+const BODY_LABELS = {
+  measured_at: '测量时间',
+  weight_kg: '体重(kg)',
+  bmi: 'BMI',
+  body_fat_percent: '体脂率(%)',
+  fat_mass_kg: '脂肪量(kg)',
+  muscle_mass_kg: '肌肉量(kg)',
+  skeletal_muscle_kg: '骨骼肌量(kg)',
+  water_percent: '水分率(%)',
+  bone_mass_kg: '骨量(kg)',
+  basal_metabolism: '基础代谢(kcal)',
+  visceral_fat_level: '内脏脂肪等级',
+  protein_percent: '蛋白质率(%)',
+  source: '数据来源',
+  notes: '身体备注'
+};
+
+// 表是否已迁移（缓存 30 秒，避免每个请求都探测）
+let bodyCap = { at: 0, ready: null };
+async function bodyReady(force = false) {
+  if (!force && bodyCap.ready !== null && Date.now() - bodyCap.at < 30000) return bodyCap.ready;
+  const { error } = await supabase.from('body_measurements').select('id').limit(1);
+  bodyCap = { at: Date.now(), ready: !error };
+  return bodyCap.ready;
+}
+
+function bodyNotReady(res) {
+  return fail(res, 503, 'NO_BODY_TABLE',
+    '数据库尚未执行第五阶段迁移（缺少 body_measurements 表），请先运行 supabase/migration-v5-body-measurements.sql');
+}
+
+// 数值清洗：'' / null → null（视为未填）；非法或越界 → undefined（调用方报错）
+function bodyNum(v, min, max, decimals) {
+  if (v === null || v === undefined) return null;
+  const s = typeof v === 'string' ? v.trim() : v;
+  if (s === '') return null;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return undefined;
+  if (n < min || n > max) return undefined;
+  const f = Math.pow(10, decimals);
+  return Math.round(n * f) / f;
+}
+
+// 测量时间：接受 ISO / datetime-local；无时区按服务器本地时区解释
+function bodyTime(v) {
+  if (typeof v !== 'string' || !v.trim()) return null;
+  const d = new Date(v.trim());
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+// 把请求体整理成可写库的行；返回 { row } 或 { error }
+function buildBodyRow(body, { partial = false } = {}) {
+  const out = {};
+  const bad = [];
+
+  for (const [key, min, max, dec] of BODY_NUM_FIELDS) {
+    if (partial && !Object.prototype.hasOwnProperty.call(body, key)) continue;
+    const v = bodyNum(body[key], min, max, dec);
+    if (v === undefined) { bad.push(BODY_LABELS[key]); continue; }
+    out[key] = v;
+  }
+
+  if (!partial || Object.prototype.hasOwnProperty.call(body, 'measured_at')) {
+    const t = bodyTime(body.measured_at);
+    if (!t) bad.push('测量时间');
+    else out.measured_at = t;
+  }
+
+  if (!partial || Object.prototype.hasOwnProperty.call(body, 'notes')) {
+    const n = cleanText(body.notes, 1000);
+    out.notes = n || null;
+  }
+
+  // 来源第一阶段固定 manual；即使传别的值也不采信，避免伪造设备数据
+  if (!partial) out.source = 'manual';
+  else if (Object.prototype.hasOwnProperty.call(body, 'source')) out.source = 'manual';
+
+  if (bad.length) return { error: `以下字段格式不正确：${bad.join('、')}` };
+  return { row: out };
+}
+
+// 列表：按测量时间倒序
+app.get('/api/body-measurements', wrap(async (req, res) => {
+  if (!(await bodyReady())) return bodyNotReady(res);
+
+  const limit = Math.min(Number(req.query.limit) || 500, 2000);
+  const from = isDate(req.query.from) ? req.query.from : null;
+  const to = isDate(req.query.to) ? req.query.to : null;
+
+  let q = supabase.from('body_measurements').select('*')
+    .order('measured_at', { ascending: false }).limit(limit);
+  if (from) q = q.gte('measured_at', `${from}T00:00:00+08:00`);
+  if (to) q = q.lte('measured_at', `${to}T23:59:59+08:00`);
+
+  const { data, error } = await q;
+  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+
+  const rows = data || [];
+  res.json({
+    success: true,
+    data: rows,
+    stats: {
+      count: rows.length,
+      latest: rows[0] || null,
+      lastAt: rows.length ? rows[0].measured_at : null,
+      firstAt: rows.length ? rows[rows.length - 1].measured_at : null
+    },
+    capabilities: { body: true }
+  });
+}));
+
+// 导出 CSV（全量，按时间升序，便于表格软件画图）
+app.get('/api/body-measurements/export.csv', wrap(async (req, res) => {
+  if (!(await bodyReady())) return bodyNotReady(res);
+
+  const { data, error } = await supabase.from('body_measurements')
+    .select('*').order('measured_at', { ascending: true });
+  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+
+  const cols = ['measured_at', 'weight_kg', 'bmi', 'body_fat_percent', 'fat_mass_kg',
+    'muscle_mass_kg', 'skeletal_muscle_kg', 'water_percent', 'bone_mass_kg',
+    'basal_metabolism', 'visceral_fat_level', 'protein_percent', 'source', 'notes'];
+
+  const esc = (v) => {
+    const s = v === null || v === undefined ? '' : String(v);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const fmtTime = (v) => {
+    if (!v) return '';
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) return String(v);
+    const p = (n) => String(n).padStart(2, '0');
+    const x = new Date(d.getTime() + TZ_OFFSET_MIN * 60000);
+    return `${x.getUTCFullYear()}-${p(x.getUTCMonth() + 1)}-${p(x.getUTCDate())} ${p(x.getUTCHours())}:${p(x.getUTCMinutes())}`;
+  };
+
+  const lines = [cols.map((c) => esc(BODY_LABELS[c] || c)).join(',')];
+  (data || []).forEach((r) => {
+    lines.push(cols.map((c) => esc(c === 'measured_at' ? fmtTime(r[c]) : r[c])).join(','));
+  });
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="body-measurements-${stamp}.csv"`);
+  res.send('\uFEFF' + lines.join('\r\n'));
+}));
+
+// 导出 JSON 备份
+app.get('/api/body-measurements/export.json', wrap(async (req, res) => {
+  if (!(await bodyReady())) return bodyNotReady(res);
+
+  const { data, error } = await supabase.from('body_measurements')
+    .select('*').order('measured_at', { ascending: true });
+  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="body-measurements-backup-${stamp}.json"`);
+  res.send(JSON.stringify({
+    version: '3.0',
+    module: 'body_measurements',
+    exportedAt: new Date().toISOString(),
+    count: (data || []).length,
+    // 明确标注：这些数值全部来自用户手动录入
+    sourcePolicy: 'manual-only',
+    data: data || []
+  }, null, 2));
+}));
+
+// JSON 恢复：按 measured_at 判重，已存在则跳过，绝不覆盖既有记录
+app.post('/api/body-measurements/import', wrap(async (req, res) => {
+  if (!(await bodyReady())) return bodyNotReady(res);
+
+  const body = req.body || {};
+  const list = Array.isArray(body.data) ? body.data
+    : (Array.isArray(body.measurements) ? body.measurements : null);
+  if (!list) return fail(res, 400, 'INVALID_BODY', '请求体需要包含 data 数组');
+  if (list.length > 2000) return fail(res, 400, 'TOO_MANY', '一次最多导入 2000 条');
+
+  const { data: exist, error: readErr } = await supabase
+    .from('body_measurements').select('measured_at');
+  if (readErr) return fail(res, 500, 'DB_ERROR', readErr.message);
+
+  const seen = new Set((exist || []).map((r) => new Date(r.measured_at).toISOString()));
+
+  let inserted = 0;
+  let skipped = 0;
+  const skippedRows = [];
+  const toInsert = [];
+
+  list.forEach((item, idx) => {
+    const { row, error } = buildBodyRow(item || {});
+    if (error) { skipped += 1; skippedRows.push({ index: idx, reason: error }); return; }
+    if (seen.has(row.measured_at)) { skipped += 1; skippedRows.push({ index: idx, reason: '该时间点已存在' }); return; }
+    seen.add(row.measured_at);
+    toInsert.push(row);
+  });
+
+  if (toInsert.length) {
+    const { error: insErr } = await supabase.from('body_measurements').insert(toInsert);
+    if (insErr) return fail(res, 500, 'DB_ERROR', insErr.message);
+    inserted = toInsert.length;
+  }
+
+  res.json({ success: true, inserted, skipped, skippedRows: skippedRows.slice(0, 20) });
+}));
+
+// 单条详情
+app.get('/api/body-measurements/:id', wrap(async (req, res) => {
+  if (!(await bodyReady())) return bodyNotReady(res);
+
+  const { data, error } = await supabase.from('body_measurements')
+    .select('*').eq('id', req.params.id).limit(1);
+  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '这条测量记录不存在');
+
+  res.json({ success: true, data: data[0] });
+}));
+
+// 新增
+app.post('/api/body-measurements', wrap(async (req, res) => {
+  if (!(await bodyReady())) return bodyNotReady(res);
+
+  const { row, error } = buildBodyRow(req.body || {});
+  if (error) return fail(res, 400, 'INVALID_FIELD', error);
+
+  // 防重复提交：同一测点前后 60 秒内、且体重相同的记录视为重复
+  const t = new Date(row.measured_at).getTime();
+  const { data: near, error: dupErr } = await supabase.from('body_measurements')
+    .select('id, measured_at, weight_kg')
+    .gte('measured_at', new Date(t - 60000).toISOString())
+    .lte('measured_at', new Date(t + 60000).toISOString())
+    .limit(10);
+  if (dupErr) return fail(res, 500, 'DB_ERROR', dupErr.message);
+
+  const dup = (near || []).find((r) => {
+    const same = Math.abs(new Date(r.measured_at).getTime() - t) <= 60000;
+    const w1 = r.weight_kg === null ? null : Number(r.weight_kg);
+    const w2 = row.weight_kg === null ? null : Number(row.weight_kg);
+    return same && w1 === w2;
+  });
+  if (dup) {
+    return fail(res, 409, 'DUPLICATE', '这个时间点已经有一条相同体重的记录了，可能是重复提交', { id: dup.id });
+  }
+
+  const { data, error: insErr } = await supabase.from('body_measurements')
+    .insert([row]).select();
+  if (insErr) return fail(res, 500, 'DB_ERROR', insErr.message);
+
+  res.json({ success: true, data: (data || [])[0] });
+}));
+
+// 修改（只更新传了的字段）
+app.patch('/api/body-measurements/:id', wrap(async (req, res) => {
+  if (!(await bodyReady())) return bodyNotReady(res);
+
+  const id = req.params.id;
+  const body = req.body || {};
+
+  const { data: old, error: readErr } = await supabase.from('body_measurements')
+    .select('*').eq('id', id).limit(1);
+  if (readErr) return fail(res, 500, 'DB_ERROR', readErr.message);
+  if (!old || !old.length) return fail(res, 404, 'NOT_FOUND', '这条测量记录不存在');
+
+  const { row, error } = buildBodyRow(body, { partial: true });
+  if (error) return fail(res, 400, 'INVALID_FIELD', error);
+  if (!Object.keys(row).length) return fail(res, 400, 'EMPTY_PATCH', '没有需要修改的字段');
+
+  row.updated_at = new Date().toISOString();
+
+  const { data, error: updErr } = await supabase.from('body_measurements')
+    .update(row).eq('id', id).select();
+  if (updErr) return fail(res, 500, 'DB_ERROR', updErr.message);
+
+  res.json({ success: true, data: (data || [])[0] });
+}));
+
+// 删除
+app.delete('/api/body-measurements/:id', wrap(async (req, res) => {
+  if (!(await bodyReady())) return bodyNotReady(res);
+
+  const { data, error } = await supabase.from('body_measurements')
+    .delete().eq('id', req.params.id).select();
+  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '这条测量记录不存在');
+
+  res.json({ success: true, id: req.params.id });
+}));
+
+// ============================================================
 // 统一错误处理
 // ============================================================
 app.use((err, req, res, next) => {

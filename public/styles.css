@@ -4132,3 +4132,351 @@ body::before {
 @media (prefers-reduced-motion: reduce) {
   body::before { transform: none; }
 }
+
+/* ============================================================
+   健身中心 · 身体数据
+   ------------------------------------------------------------
+   沿用全站蓝白 SaaS 风格：卡片 / 圆角 / 浅描边 / 主色强调
+   移动端优先保证 390px 下不出现横向滚动
+   ============================================================ */
+
+.bm-hero {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 20px 22px;
+  border-radius: var(--radius);
+  background: var(--gradient-soft);
+  border: 1px solid var(--border);
+  margin-bottom: 14px;
+  min-width: 0;
+}
+
+.bm-hero-text { min-width: 0; }
+
+.bm-hero-text h2 {
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: .2px;
+  margin: 0 0 5px;
+  color: var(--text);
+}
+
+.bm-hero-text p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-2);
+  max-width: 60ch;
+}
+
+.bm-hero-acts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 数据来源声明条 */
+.bm-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-2);
+}
+
+.bm-notice .icon {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  color: var(--warning);
+}
+
+.bm-notice strong { color: var(--text); font-weight: 600; }
+
+.bm-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--danger);
+}
+
+.bm-banner .icon { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 1px; }
+.bm-banner code { font-size: 11.5px; background: rgba(0,0,0,.05); padding: 1px 5px; border-radius: 5px; }
+
+/* 最新一次 */
+.bm-latest-card { margin-bottom: 14px; min-width: 0; }
+
+.bm-latest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.bm-latest-head h3 { font-size: 14px; font-weight: 600; margin: 0; }
+.bm-latest-time { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+.bm-latest-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(102px, 1fr));
+  gap: 8px;
+}
+
+.bm-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 11px;
+  border-radius: var(--radius-xs);
+  background: var(--card-2);
+  border: 1px solid var(--border);
+}
+
+.bm-cell-label { font-size: 11px; color: var(--text-3); }
+
+.bm-cell-value {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bm-cell-unit { font-size: 10.5px; font-weight: 400; color: var(--text-3); margin-left: 2px; }
+
+/* 趋势图 */
+.bm-chart-card { margin-bottom: 14px; min-width: 0; }
+
+.bm-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.bm-chart-head h3 { font-size: 14px; font-weight: 600; margin: 0; }
+
+.bm-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--card-2);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.bm-seg .seg-btn {
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.bm-seg .seg-btn.active {
+  background: var(--primary);
+  color: #fff;
+}
+
+.bm-metric { margin-bottom: 6px; }
+
+.bm-chart-wrap {
+  position: relative;
+  margin-top: 10px;
+  min-height: 220px;
+  overflow: hidden;
+}
+
+.bm-chart { display: block; width: 100%; height: 220px; max-width: 100%; }
+
+.bm-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 220px;
+  padding: 0 18px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.bm-empty .icon { width: 28px; height: 28px; opacity: .45; }
+.bm-empty p { margin: 0; }
+
+.bm-chart-tip { margin: 8px 0 0; font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
+
+.bm-empty-inline { margin: 6px 0; font-size: 12.5px; color: var(--text-3); line-height: 1.6; }
+
+/* 历史记录 */
+.bm-list-card { min-width: 0; }
+
+.bm-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.bm-list-head h3 { font-size: 14px; font-weight: 600; margin: 0; }
+
+.bm-list-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bm-count { font-size: 12px; color: var(--text-3); }
+
+.bm-list { display: flex; flex-direction: column; gap: 6px; }
+
+.bm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--card-2);
+  border: 1px solid var(--border);
+  transition: border-color .18s, background .18s;
+}
+
+.bm-row:hover { border-color: var(--border-2); }
+.bm-row.open { background: var(--card); border-color: var(--primary-light); }
+
+.bm-row-main {
+  flex: 1 1 170px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+}
+
+.bm-row-time {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.bm-row-sum {
+  font-size: 11.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bm-row-acts { display: flex; gap: 2px; flex: 0 0 auto; }
+
+.bm-row-detail {
+  flex: 1 0 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(94px, 1fr));
+  gap: 8px;
+  padding-top: 10px;
+  margin-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.bm-detail-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.bm-detail-cell span { font-size: 10.5px; color: var(--text-3); }
+.bm-detail-cell b { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.bm-detail-cell i { font-size: 10px; font-style: normal; color: var(--text-3); margin-left: 2px; }
+
+.bm-row-note {
+  grid-column: 1 / -1;
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.6;
+}
+
+.bm-row-src { grid-column: 1 / -1; margin: 0; font-size: 11px; color: var(--text-3); }
+
+/* 录入弹窗 */
+.bm-modal { max-width: 620px; }
+
+.bm-form-tip {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-3);
+}
+
+.bm-req { color: var(--danger); font-size: 11px; margin-left: 4px; }
+
+.bm-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+
+.bm-form-grid .field { min-width: 0; }
+.bm-form-grid input { width: 100%; }
+
+/* 日期时间控件有固有宽度，统一拉满，避免和下方输入框宽度不一致 */
+.bm-modal .field input,
+.bm-modal .field textarea,
+.bm-modal .field select { width: 100%; box-sizing: border-box; }
+
+#bmSource { color: var(--text-3); background: var(--bg-soft); }
+
+/* ---------- 宽屏：最新数据排成 6 列，两行更均匀 ---------- */
+@media (min-width: 900px) {
+  .bm-latest-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+
+/* ---------- 移动端 ---------- */
+@media (max-width: 560px) {
+  .bm-hero { flex-direction: column; align-items: stretch; padding: 16px; }
+  .bm-hero-text h2 { font-size: 18px; }
+  .bm-hero-acts { width: 100%; }
+  .bm-hero-acts .btn-primary,
+  .bm-hero-acts .btn-secondary { flex: 1 1 auto; justify-content: center; }
+  .bm-form-grid { grid-template-columns: 1fr; }
+  .bm-latest-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bm-row-main { flex: 1 1 100%; }
+  .bm-row-acts { width: 100%; justify-content: flex-end; }
+  .bm-list-tools { width: 100%; justify-content: space-between; }
+  .bm-chart-head { align-items: flex-start; flex-direction: column; }
+  .bm-seg { width: 100%; }
+  .bm-seg .seg-btn { flex: 1 1 auto; text-align: center; }
+  .bm-chart-wrap, .bm-empty { min-height: 200px; }
+  .bm-chart { height: 200px; }
+}
+
+@media (max-width: 400px) {
+  .bm-cell { padding: 9px 10px; }
+  .bm-cell-value { font-size: 15px; }
+  .bm-detail-cell b { font-size: 12.5px; }
+  .bm-hero-acts .btn-secondary span { font-size: 12px; }
+}

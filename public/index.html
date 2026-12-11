@@ -55,6 +55,7 @@
   <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 9a6 6 0 10-12 0c0 5-2 6.5-2 6.5h16S18 14 18 9z"></path><path d="M10.3 19a2 2 0 003.4 0"></path></symbol>
   <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"></path></symbol>
   <symbol id="i-robot" viewBox="0 0 24 24"><rect x="4" y="7.5" width="16" height="12" rx="4"></rect><circle cx="9.2" cy="13.2" r="1.4" fill="currentColor" stroke="none"></circle><circle cx="14.8" cy="13.2" r="1.4" fill="currentColor" stroke="none"></circle><path d="M12 3.5v4M9.5 17.2h5"></path><path d="M2.5 12v3M21.5 12v3"></path></symbol>
+  <symbol id="i-body" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="4"></rect><path d="M7.6 11.2a4.8 4.8 0 018.8 0"></path><path d="M12 11.2l2.3 2.6"></path><path d="M8 16.2h8"></path></symbol>
 </svg>
 
 <div id="app">
@@ -80,6 +81,10 @@
       <button class="nav-item" data-nav="analytics"><svg class="icon c-green"><use href="#i-chart"/></svg><span>数据分析</span></button>
       <button class="nav-item" data-nav="album"><svg class="icon c-teal"><use href="#i-photo"/></svg><span>我的相册</span></button>
       <button class="nav-item" data-nav="settings"><svg class="icon c-slate"><use href="#i-settings"/></svg><span>个性化设置</span></button>
+
+      <div class="nav-divider"></div>
+      <div class="nav-group-title">健身中心</div>
+      <button class="nav-item" data-nav="body"><svg class="icon c-green"><use href="#i-body"/></svg><span>身体数据</span></button>
 
       <div class="nav-divider"></div>
       <div class="nav-group-title">更多</div>
@@ -645,6 +650,85 @@
     </section>
 
     <!-- ========== 系统设置 ========== -->
+    <!-- ========== 健身中心 · 身体数据 ========== -->
+    <section class="view" id="viewBody" hidden>
+      <div class="bm-hero">
+        <div class="bm-hero-text">
+          <h2>身体数据</h2>
+          <p>记录体脂秤读数，观察长期变化。单次结果不代表健康状况，不做任何诊断结论。</p>
+        </div>
+        <div class="bm-hero-acts">
+          <button class="btn-secondary" id="bmExportCsv">
+            <svg class="icon"><use href="#i-download"/></svg><span>CSV</span>
+          </button>
+          <button class="btn-secondary" id="bmExportJson">
+            <svg class="icon"><use href="#i-download"/></svg><span>JSON 备份</span>
+          </button>
+          <button class="btn-primary" id="bmNewBtn">
+            <svg class="icon"><use href="#i-plus"/></svg><span>新增测量</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="bm-notice">
+        <svg class="icon"><use href="#i-alert"/></svg>
+        <span>本页所有指标均为<strong>用户手动录入</strong>，不来自设备自动同步。数据仅供自我观察，不构成健康建议。</span>
+      </div>
+
+      <div class="bm-banner" id="bmBanner" hidden></div>
+
+      <!-- 最新一次测量 -->
+      <div class="card bm-latest-card" id="bmLatestCard">
+        <div class="bm-latest-head">
+          <h3>最新一次</h3>
+          <span class="bm-latest-time" id="bmLatestTime">—</span>
+        </div>
+        <div class="bm-latest-grid" id="bmLatestGrid"></div>
+      </div>
+
+      <!-- 趋势图 -->
+      <div class="card bm-chart-card">
+        <div class="bm-chart-head">
+          <h3>变化趋势</h3>
+          <div class="bm-seg bm-range" id="bmRange" role="group" aria-label="时间范围">
+            <button class="seg-btn active" data-range="30">近 30 天</button>
+            <button class="seg-btn" data-range="90">近 90 天</button>
+            <button class="seg-btn" data-range="365">近一年</button>
+            <button class="seg-btn" data-range="all">全部</button>
+          </div>
+        </div>
+        <div class="bm-seg bm-metric" id="bmMetric" role="group" aria-label="指标">
+          <button class="seg-btn active" data-metric="weight_kg">体重</button>
+          <button class="seg-btn" data-metric="body_fat_percent">体脂率</button>
+          <button class="seg-btn" data-metric="muscle_mass_kg">肌肉量</button>
+        </div>
+        <div class="bm-chart-wrap">
+          <svg class="bm-chart" id="bmChart" viewBox="0 0 600 220" preserveAspectRatio="none"
+               role="img" aria-label="身体数据变化趋势折线图"></svg>
+          <div class="bm-empty" id="bmChartEmpty" hidden>
+            <svg class="icon"><use href="#i-chart"/></svg>
+            <p>记录不足，同一指标至少需要两条才能画出趋势</p>
+          </div>
+        </div>
+        <p class="bm-chart-tip">横轴为测量日期，纵轴为所选指标。数据点来自手动录入。</p>
+      </div>
+
+      <!-- 历史记录 -->
+      <div class="card bm-list-card">
+        <div class="bm-list-head">
+          <h3>历史记录</h3>
+          <div class="bm-list-tools">
+            <span class="bm-count" id="bmCount">0 条</span>
+            <button class="btn-secondary" id="bmImportBtn">
+              <svg class="icon"><use href="#i-upload"/></svg><span>导入 JSON</span>
+            </button>
+            <input type="file" id="bmImportFile" accept="application/json,.json" hidden>
+          </div>
+        </div>
+        <div class="bm-list" id="bmList"></div>
+      </div>
+    </section>
+
     <section class="view" id="viewSettings" hidden>
       <div class="settings-container">
         <div class="card">
@@ -779,6 +863,86 @@
     <div class="modal-foot">
       <button class="btn-secondary" id="modalCancel">取消</button>
       <button class="btn-primary" id="modalSave">添加任务</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========== 身体数据 · 新增/编辑弹窗 ========== -->
+<div class="modal-overlay" id="bmModal" hidden>
+  <div class="modal bm-modal">
+    <div class="modal-head">
+      <h3 id="bmModalTitle">新增测量</h3>
+      <button class="icon-btn" id="bmModalClose" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <p class="bm-form-tip">所有指标都可以留空，只填你体脂秤上真实显示的数值，不要猜。</p>
+
+      <div class="field">
+        <label>测量日期与时间 <span class="bm-req">必填</span></label>
+        <input type="datetime-local" id="bmMeasuredAt">
+      </div>
+
+      <div class="bm-form-grid">
+        <div class="field">
+          <label>体重 (kg)</label>
+          <input type="number" id="bmWeight" step="0.01" min="0" max="500" inputmode="decimal" placeholder="如 68.50">
+        </div>
+        <div class="field">
+          <label>BMI</label>
+          <input type="number" id="bmBmi" step="0.1" min="0" max="100" inputmode="decimal" placeholder="如 22.4">
+        </div>
+        <div class="field">
+          <label>体脂率 (%)</label>
+          <input type="number" id="bmFatPct" step="0.1" min="0" max="100" inputmode="decimal" placeholder="如 18.5">
+        </div>
+        <div class="field">
+          <label>脂肪量 (kg)</label>
+          <input type="number" id="bmFatMass" step="0.01" min="0" max="500" inputmode="decimal" placeholder="如 12.60">
+        </div>
+        <div class="field">
+          <label>肌肉量 (kg)</label>
+          <input type="number" id="bmMuscle" step="0.01" min="0" max="500" inputmode="decimal" placeholder="如 50.20">
+        </div>
+        <div class="field">
+          <label>骨骼肌量 (kg)</label>
+          <input type="number" id="bmSkeletal" step="0.01" min="0" max="500" inputmode="decimal" placeholder="如 28.70">
+        </div>
+        <div class="field">
+          <label>水分率 (%)</label>
+          <input type="number" id="bmWater" step="0.1" min="0" max="100" inputmode="decimal" placeholder="如 56.2">
+        </div>
+        <div class="field">
+          <label>骨量 (kg)</label>
+          <input type="number" id="bmBone" step="0.01" min="0" max="100" inputmode="decimal" placeholder="如 2.85">
+        </div>
+        <div class="field">
+          <label>基础代谢 (kcal)</label>
+          <input type="number" id="bmBmr" step="1" min="0" max="20000" inputmode="numeric" placeholder="如 1580">
+        </div>
+        <div class="field">
+          <label>内脏脂肪等级</label>
+          <input type="number" id="bmVisceral" step="1" min="0" max="60" inputmode="numeric" placeholder="如 6">
+        </div>
+        <div class="field">
+          <label>蛋白质率 (%)</label>
+          <input type="number" id="bmProtein" step="0.1" min="0" max="100" inputmode="decimal" placeholder="如 17.8">
+        </div>
+        <div class="field">
+          <label>数据来源</label>
+          <input type="text" id="bmSource" value="manual" readonly>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>身体备注</label>
+        <textarea id="bmNotes" rows="3" maxlength="1000" placeholder="如：早晨空腹测量、运动后测量"></textarea>
+      </div>
+
+      <p class="field-hint" id="bmFormHint"></p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" id="bmModalCancel">取消</button>
+      <button class="btn-primary" id="bmModalSave">保存</button>
     </div>
   </div>
 </div>

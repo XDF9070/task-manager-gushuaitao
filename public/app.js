@@ -26,7 +26,8 @@
     aiChat: '/api/ai/chat',
     albums: '/api/albums',
     photos: '/api/photos',
-    photoSign: '/api/photos/sign'
+    photoSign: '/api/photos/sign',
+    body: '/api/body-measurements'
   };
 
   const LS = {
@@ -42,7 +43,9 @@
     taskMode: 'tm_task_mode',
     view: 'tm_view',
     albumFilter: 'tm_album_filter',
-    albumSort: 'tm_album_sort'
+    albumSort: 'tm_album_sort',
+    bmRange: 'tm_bm_range',
+    bmMetric: 'tm_bm_metric'
   };
 
   const FALLBACK_CATS = [
@@ -71,6 +74,7 @@
     analytics: '数据分析',
     categories: '分类管理',
     album: '我的相册',
+    body: '身体数据',
     settings: '个性化设置',
     ai: 'AI 任务助手'
   };
@@ -114,6 +118,18 @@
       retriedSign: false,
       viewerId: null,
       editingId: null
+    },
+    body: {
+      loaded: false,
+      loading: false,
+      records: [],
+      latest: null,
+      range: localStorage.getItem(LS.bmRange) || '30',
+      metric: localStorage.getItem(LS.bmMetric) || 'weight_kg',
+      sheetOpen: false,
+      editingId: null,
+      submitting: false,
+      error: null
     },
     planTab: 'upcoming',
     calDate: new Date(),
@@ -952,7 +968,7 @@
   // ============================================================
   // 视图切换
   // ============================================================
-  const VIEW_KEYS = ['dashboard', 'today', 'calendar', 'tasks', 'plan', 'pomodoro', 'analytics', 'categories', 'album', 'settings', 'ai'];
+  const VIEW_KEYS = ['dashboard', 'today', 'calendar', 'tasks', 'plan', 'pomodoro', 'analytics', 'categories', 'album', 'body', 'settings', 'ai'];
 
   /* 刷新后回到上次停留的页面（存储不可用时自动回落首页，不报错） */
   function restoreView() {
@@ -979,7 +995,7 @@
       dashboard: 'viewDashboard', today: 'viewToday', calendar: 'viewCalendar',
       tasks: 'viewTasks', plan: 'viewPlan', pomodoro: 'viewPomodoro',
       analytics: 'viewAnalytics', categories: 'viewCategories',
-      settings: 'viewSettings', ai: 'viewAI', album: 'viewAlbum'
+      settings: 'viewSettings', ai: 'viewAI', album: 'viewAlbum', body: 'viewBody'
     };
     Object.entries(map).forEach(([k, id]) => {
       const el = document.getElementById(id);
@@ -1008,6 +1024,7 @@
     else if (v === 'analytics') renderAnalytics();
     else if (v === 'categories') renderCategories();
     else if (v === 'album') loadAlbumData();
+    else if (v === 'body') loadBodyData();
     else if (v === 'settings') renderSettings();
     else if (v === 'ai') scheduleAIVerify();
     updateNavBadges();
@@ -1240,6 +1257,536 @@
     return out;
   }
 
+  // ============================================================
+  // 健身中心 · 身体数据
+  // ------------------------------------------------------------
+  // 约定：所有数值均为「用户手动录入」，接口从不返回设备或算法生成的值。
+  // 图表只做趋势观察，不输出任何健康结论。
+  // ============================================================
+  const BM_META = {
+    weight_kg: { label: '体重', unit: 'kg', dec: 2 },
+    bmi: { label: 'BMI', unit: '', dec: 1 },
+    body_fat_percent: { label: '体脂率', unit: '%', dec: 1 },
+    fat_mass_kg: { label: '脂肪量', unit: 'kg', dec: 2 },
+    muscle_mass_kg: { label: '肌肉量', unit: 'kg', dec: 2 },
+    skeletal_muscle_kg: { label: '骨骼肌量', unit: 'kg', dec: 2 },
+    water_percent: { label: '水分率', unit: '%', dec: 1 },
+    bone_mass_kg: { label: '骨量', unit: 'kg', dec: 2 },
+    basal_metabolism: { label: '基础代谢', unit: 'kcal', dec: 0 },
+    visceral_fat_level: { label: '内脏脂肪', unit: '级', dec: 0 },
+    protein_percent: { label: '蛋白质率', unit: '%', dec: 1 }
+  };
+
+  const BM_METRICS = ['weight_kg', 'body_fat_percent', 'muscle_mass_kg'];
+  const BM_ORDER = Object.keys(BM_META);
+
+  const BM_INPUTS = [
+    ['weight_kg', 'bmWeight'],
+    ['bmi', 'bmBmi'],
+    ['body_fat_percent', 'bmFatPct'],
+    ['fat_mass_kg', 'bmFatMass'],
+    ['muscle_mass_kg', 'bmMuscle'],
+    ['skeletal_muscle_kg', 'bmSkeletal'],
+    ['water_percent', 'bmWater'],
+    ['bone_mass_kg', 'bmBone'],
+    ['basal_metabolism', 'bmBmr'],
+    ['visceral_fat_level', 'bmVisceral'],
+    ['protein_percent', 'bmProtein']
+  ];
+
+  function bmFmtTime(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '—';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function bmToInput(iso) {
+    const d = iso ? new Date(iso) : new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function bmText(key, v) {
+    if (v === null || v === undefined || v === '') return '—';
+    const m = BM_META[key];
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    return n.toFixed(m ? m.dec : 1);
+  }
+
+  // 一条记录的摘要：体重 / 体脂率 / 已填指标数
+  function bmSummary(r) {
+    const bits = [];
+    if (r.weight_kg !== null && r.weight_kg !== undefined) bits.push(`体重 ${bmText('weight_kg', r.weight_kg)} kg`);
+    if (r.body_fat_percent !== null && r.body_fat_percent !== undefined) bits.push(`体脂率 ${bmText('body_fat_percent', r.body_fat_percent)}%`);
+    if (!bits.length) {
+      const filled = BM_ORDER.filter((k) => r[k] !== null && r[k] !== undefined);
+      bits.push(filled.length ? `${filled.length} 项指标` : '未填写指标');
+    }
+    return bits.join(' · ');
+  }
+
+  async function loadBodyData(force = false) {
+    if (state.body.loading) return;
+    if (state.body.loaded && !force) { renderBodyView(); return; }
+    state.body.loading = true;
+    try {
+      const json = await api(`${API.body}?limit=500`);
+      state.body.records = json.data || [];
+      state.body.latest = json.stats ? json.stats.latest : (state.body.records[0] || null);
+      state.body.error = null;
+      state.body.loaded = true;
+    } catch (err) {
+      state.body.records = [];
+      state.body.latest = null;
+      state.body.error = err;
+    } finally {
+      state.body.loading = false;
+    }
+    renderBodyView();
+  }
+
+  function renderBodyView() {
+    const banner = $('#bmBanner');
+    if (banner) {
+      const err = state.body.error;
+      if (err) {
+        banner.hidden = false;
+        banner.innerHTML = err.code === 'NO_BODY_TABLE'
+          ? `${icon('alert')}<span>数据库还没有身体数据表。请在 Supabase 执行 <code>supabase/migration-v5-body-measurements.sql</code> 后刷新。</span>`
+          : `${icon('alert')}<span>加载失败：${esc(err.message)}</span>`;
+      } else {
+        banner.hidden = true;
+      }
+    }
+    renderBodyLatest();
+    renderBodyChart();
+    renderBodyList();
+    const count = $('#bmCount');
+    if (count) count.textContent = `${state.body.records.length} 条`;
+    $$('#bmMetric .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.metric === state.body.metric));
+    $$('#bmRange .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.range === state.body.range));
+  }
+
+  function renderBodyLatest() {
+    const grid = $('#bmLatestGrid');
+    const time = $('#bmLatestTime');
+    if (!grid) return;
+    const r = state.body.latest;
+
+    if (!r) {
+      if (time) time.textContent = '—';
+      grid.innerHTML = '<p class="bm-empty-inline">还没有记录，点右上角「新增测量」开始</p>';
+      return;
+    }
+    if (time) time.textContent = bmFmtTime(r.measured_at);
+
+    const cells = BM_ORDER
+      .filter((k) => r[k] !== null && r[k] !== undefined)
+      .map((k) => {
+        const m = BM_META[k];
+        return `<div class="bm-cell">
+          <span class="bm-cell-label">${m.label}</span>
+          <b class="bm-cell-value">${bmText(k, r[k])}<span class="bm-cell-unit">${m.unit}</span></b>
+        </div>`;
+      });
+
+    if (!cells.length) {
+      grid.innerHTML = '<p class="bm-empty-inline">这条记录只填了时间，没有填写任何指标</p>';
+    } else {
+      grid.innerHTML = cells.join('');
+    }
+  }
+
+  function renderBodyChart() {
+    const svg = $('#bmChart');
+    const empty = $('#bmChartEmpty');
+    if (!svg) return;
+
+    const metric = state.body.metric;
+    const rangeDays = state.body.range;
+    const meta = BM_META[metric] || BM_META.weight_kg;
+
+    const asc = state.body.records.slice().sort(
+      (a, b) => new Date(a.measured_at) - new Date(b.measured_at)
+    );
+    const cut = rangeDays === 'all' ? 0 : Date.now() - Number(rangeDays) * 86400000;
+
+    const pts = asc
+      .filter((r) => new Date(r.measured_at).getTime() >= cut)
+      .filter((r) => r[metric] !== null && r[metric] !== undefined && Number.isFinite(Number(r[metric])))
+      .map((r) => ({ t: new Date(r.measured_at).getTime(), v: Number(r[metric]) }));
+
+    if (pts.length < 2) {
+      svg.innerHTML = '';
+      svg.style.display = 'none';
+      if (empty) empty.hidden = false;
+      return;
+    }
+    svg.style.display = '';
+    if (empty) empty.hidden = true;
+
+    const host = svg.parentElement;
+    const w = Math.max(260, host ? host.clientWidth : 320);
+    const h = 220;
+    svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    svg.setAttribute('width', w);
+    svg.setAttribute('height', h);
+
+    const padL = 46;
+    const padR = 14;
+    const padT = 16;
+    const padB = 30;
+    const iw = w - padL - padR;
+    const ih = h - padT - padB;
+
+    const vs = pts.map((p) => p.v);
+    let lo = Math.min(...vs);
+    let hi = Math.max(...vs);
+    if (lo === hi) { lo -= 1; hi += 1; }
+    const pad = (hi - lo) * 0.15;
+    lo -= pad; hi += pad;
+
+    const t0 = pts[0].t;
+    const t1 = pts[pts.length - 1].t;
+    const span = (t1 - t0) || 1;
+    const X = (t) => padL + (iw * (t - t0)) / span;
+    const Y = (v) => padT + ih - (ih * (v - lo)) / (hi - lo);
+
+    const coords = pts.map((p) => ({ x: X(p.t), y: Y(p.v), v: p.v, t: p.t }));
+
+    let line = `M ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`;
+    coords.slice(1).forEach((c) => { line += ` L ${c.x.toFixed(1)} ${c.y.toFixed(1)}`; });
+    const area = `${line} L ${coords[coords.length - 1].x.toFixed(1)} ${padT + ih} L ${coords[0].x.toFixed(1)} ${padT + ih} Z`;
+
+    const grid = [0, 0.5, 1].map((f) => {
+      const v = lo + (hi - lo) * f;
+      const yy = Y(v);
+      return `<line x1="${padL}" y1="${yy.toFixed(1)}" x2="${w - padR}" y2="${yy.toFixed(1)}"
+        stroke="var(--border)" stroke-width="1" stroke-dasharray="${f === 0 ? '0' : '3 4'}"/>
+        <text x="${padL - 8}" y="${(yy + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-3)">${v.toFixed(meta.dec)}</text>`;
+    }).join('');
+
+    const labelCount = w < 420 ? 3 : 5;
+    const seenIdx = new Set();
+    const labels = [];
+    for (let i = 0; i < labelCount; i += 1) {
+      const idx = Math.round((coords.length - 1) * i / Math.max(1, labelCount - 1));
+      if (seenIdx.has(idx)) continue;
+      seenIdx.add(idx);
+      const c = coords[idx];
+      const d = new Date(c.t);
+      // 首尾标签用 start/end，避免贴边被容器裁掉
+      const anchor = idx === 0 ? 'start' : (idx === coords.length - 1 ? 'end' : 'middle');
+      labels.push(`<text x="${c.x.toFixed(1)}" y="${h - 8}" text-anchor="${anchor}" font-size="10" fill="var(--text-3)">${d.getMonth() + 1}/${d.getDate()}</text>`);
+    }
+
+    const dots = coords.length <= 60
+      ? coords.map((c) => {
+        const d = new Date(c.t);
+        return `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="3.4" fill="var(--card)" stroke="var(--primary)" stroke-width="2"><title>${d.getMonth() + 1}/${d.getDate()} ${meta.label} ${c.v.toFixed(meta.dec)}${meta.unit}</title></circle>`;
+      }).join('')
+      : '';
+
+    svg.innerHTML = `
+      <defs>
+        <linearGradient id="bmAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="var(--primary)" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
+      ${grid}
+      <path d="${area}" fill="url(#bmAreaGrad)"/>
+      <path d="${line}" fill="none" stroke="var(--primary)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+      ${dots}
+      ${labels.join('')}
+    `;
+  }
+
+  function renderBodyList() {
+    const box = $('#bmList');
+    if (!box) return;
+
+    if (state.body.error) {
+      box.innerHTML = `<p class="bm-empty-inline">${esc(state.body.error.message)}</p>`;
+      return;
+    }
+    if (!state.body.records.length) {
+      box.innerHTML = '<p class="bm-empty-inline">还没有测量记录。每次称完体重，手动录一条，长期才有参考价值。</p>';
+      return;
+    }
+
+    // 已按 measured_at 倒序返回
+    box.innerHTML = state.body.records.map((r) => {
+      const cells = BM_ORDER
+        .filter((k) => r[k] !== null && r[k] !== undefined)
+        .map((k) => {
+          const m = BM_META[k];
+          return `<div class="bm-detail-cell">
+            <span>${m.label}</span>
+            <b>${bmText(k, r[k])}<i>${m.unit}</i></b>
+          </div>`;
+        }).join('');
+
+      return `<div class="bm-row" data-id="${esc(r.id)}">
+        <button class="bm-row-main" type="button" data-act="toggle" aria-expanded="false">
+          <span class="bm-row-time">${bmFmtTime(r.measured_at)}</span>
+          <span class="bm-row-sum">${bmSummary(r)}</span>
+        </button>
+        <div class="bm-row-acts">
+          <button class="icon-btn" type="button" data-act="edit" title="编辑" aria-label="编辑"><svg class="icon"><use href="#i-edit"/></svg></button>
+          <button class="icon-btn" type="button" data-act="del" title="删除" aria-label="删除"><svg class="icon"><use href="#i-trash"/></svg></button>
+        </div>
+        <div class="bm-row-detail" hidden>
+          ${cells || '<span class="bm-empty-inline">这条记录没有填写指标</span>'}
+          ${r.notes ? `<p class="bm-row-note">备注：${esc(r.notes)}</p>` : ''}
+          <p class="bm-row-src">来源：${r.source === 'manual' ? '用户手动录入' : esc(r.source)}</p>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function bmSetForm(record) {
+    state.body.editingId = record ? record.id : null;
+    const title = $('#bmModalTitle');
+    if (title) title.textContent = record ? '编辑测量记录' : '新增测量';
+
+    const timeEl = $('#bmMeasuredAt');
+    if (timeEl) timeEl.value = bmToInput(record ? record.measured_at : null);
+
+    BM_INPUTS.forEach(([key, id]) => {
+      const el = $('#' + id);
+      if (!el) return;
+      const v = record ? record[key] : null;
+      el.value = (v === null || v === undefined) ? '' : String(v);
+    });
+
+    const notes = $('#bmNotes');
+    if (notes) notes.value = record && record.notes ? record.notes : '';
+
+    const hint = $('#bmFormHint');
+    if (hint) hint.textContent = '';
+  }
+
+  function bmOpenSheet(id) {
+    if (!(state.body.loaded)) { toast('数据还在加载，请稍候', 'warn'); return; }
+    const rec = id ? state.body.records.find((r) => r.id === id) : null;
+    if (id && !rec) { toast('找不到这条记录', 'err'); return; }
+    bmSetForm(rec);
+    const m = $('#bmModal');
+    if (m) m.hidden = false;
+    state.body.sheetOpen = true;
+    setTimeout(() => {
+      const t = $('#bmMeasuredAt');
+      if (t && !id) t.focus();
+    }, 60);
+  }
+
+  function bmCloseSheet() {
+    const m = $('#bmModal');
+    if (m) m.hidden = true;
+    state.body.sheetOpen = false;
+    state.body.editingId = null;
+    state.body.submitting = false;
+    const btn = $('#bmModalSave');
+    if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+  }
+
+  async function bmSave() {
+    if (state.body.submitting) return;
+
+    const timeEl = $('#bmMeasuredAt');
+    const hint = $('#bmFormHint');
+    const rawTime = timeEl ? timeEl.value : '';
+
+    if (!rawTime) {
+      if (hint) hint.textContent = '请填写测量日期与时间';
+      if (timeEl) timeEl.focus();
+      return;
+    }
+
+    const payload = { measured_at: new Date(rawTime).toISOString() };
+    BM_INPUTS.forEach(([key, id]) => {
+      const el = $('#' + id);
+      if (!el) return;
+      const raw = String(el.value || '').trim();
+      payload[key] = raw === '' ? null : raw;
+    });
+    const notesEl = $('#bmNotes');
+    payload.notes = notesEl && notesEl.value.trim() ? notesEl.value.trim() : null;
+
+    // 全部留空也允许保存（只记录测量时间），但给一句提示
+    const filled = BM_INPUTS.some(([key]) => payload[key] !== null);
+
+    const btn = $('#bmModalSave');
+    state.body.submitting = true;
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+
+    try {
+      if (state.body.editingId) {
+        await patchJSON(`${API.body}/${state.body.editingId}`, payload);
+        toast('已更新这条记录');
+      } else {
+        await postJSON(API.body, payload);
+        toast(filled ? '已保存本次测量' : '已保存（未填写指标）');
+      }
+      bmCloseSheet();
+      await loadBodyData(true);
+    } catch (err) {
+      if (err.code === 'DUPLICATE') {
+        if (hint) hint.textContent = '这个时间点已经有一条相同体重的记录了，避免重复提交。';
+      } else {
+        if (hint) hint.textContent = err.message;
+      }
+      toast(err.message, 'err');
+    } finally {
+      state.body.submitting = false;
+      if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+    }
+  }
+
+  async function bmDelete(id) {
+    const rec = state.body.records.find((r) => r.id === id);
+    if (!rec) return;
+    const label = bmFmtTime(rec.measured_at);
+    if (!window.confirm(`确定删除 ${label} 这条测量记录吗？删除后无法恢复。`)) return;
+
+    try {
+      await api(`${API.body}/${id}`, { method: 'DELETE' });
+      toast('已删除');
+      await loadBodyData(true);
+    } catch (err) {
+      toast('删除失败：' + err.message, 'err');
+    }
+  }
+
+  async function bmExport(format) {
+    try {
+      const res = await fetch(`${API.body}/export.${format}`);
+      if (!res.ok) throw new Error(`导出失败（HTTP ${res.status}）`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `body-measurements-${new Date().toISOString().slice(0, 10)}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      toast(`已导出 ${format.toUpperCase()} 文件`);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  async function bmImport(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text);
+      const list = Array.isArray(json) ? json : (json.data || json.measurements);
+      if (!Array.isArray(list)) throw new Error('文件里没有 data 数组');
+      const r = await postJSON(`${API.body}/import`, { data: list });
+      toast(`导入完成：新增 ${r.inserted} 条，跳过 ${r.skipped} 条`);
+      await loadBodyData(true);
+    } catch (err) {
+      toast('导入失败：' + err.message, 'err');
+    }
+  }
+
+  function bindBody() {
+    const newBtn = $('#bmNewBtn');
+    if (newBtn) newBtn.addEventListener('click', () => bmOpenSheet(null));
+
+    const csvBtn = $('#bmExportCsv');
+    if (csvBtn) csvBtn.addEventListener('click', () => bmExport('csv'));
+
+    const jsonBtn = $('#bmExportJson');
+    if (jsonBtn) jsonBtn.addEventListener('click', () => bmExport('json'));
+
+    const importBtn = $('#bmImportBtn');
+    const importFile = $('#bmImportFile');
+    if (importBtn && importFile) {
+      importBtn.addEventListener('click', () => importFile.click());
+      importFile.addEventListener('change', () => {
+        const f = importFile.files && importFile.files[0];
+        importFile.value = '';
+        bmImport(f);
+      });
+    }
+
+    const metricBox = $('#bmMetric');
+    if (metricBox) {
+      metricBox.addEventListener('click', (e) => {
+        const btn = e.target.closest('.seg-btn');
+        if (!btn || !btn.dataset.metric) return;
+        state.body.metric = btn.dataset.metric;
+        localStorage.setItem(LS.bmMetric, state.body.metric);
+        renderBodyChart();
+        $$('#bmMetric .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    }
+
+    const rangeBox = $('#bmRange');
+    if (rangeBox) {
+      rangeBox.addEventListener('click', (e) => {
+        const btn = e.target.closest('.seg-btn');
+        if (!btn || !btn.dataset.range) return;
+        state.body.range = btn.dataset.range;
+        localStorage.setItem(LS.bmRange, state.body.range);
+        renderBodyChart();
+        $$('#bmRange .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    }
+
+    const list = $('#bmList');
+    if (list) {
+      list.addEventListener('click', (e) => {
+        const row = e.target.closest('.bm-row');
+        if (!row) return;
+        const act = e.target.closest('[data-act]');
+        const id = row.dataset.id;
+        const action = act ? act.dataset.act : 'toggle';
+
+        if (action === 'edit') { bmOpenSheet(id); return; }
+        if (action === 'del') { bmDelete(id); return; }
+
+        const detail = row.querySelector('.bm-row-detail');
+        const main = row.querySelector('.bm-row-main');
+        if (!detail) return;
+        const open = detail.hidden;
+        detail.hidden = !open;
+        row.classList.toggle('open', open);
+        if (main) main.setAttribute('aria-expanded', String(open));
+      });
+    }
+
+    const modal = $('#bmModal');
+    if (modal) {
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) bmCloseSheet();
+      });
+    }
+    const closeBtn = $('#bmModalClose');
+    if (closeBtn) closeBtn.addEventListener('click', bmCloseSheet);
+    const cancelBtn = $('#bmModalCancel');
+    if (cancelBtn) cancelBtn.addEventListener('click', bmCloseSheet);
+    const saveBtn = $('#bmModalSave');
+    if (saveBtn) saveBtn.addEventListener('click', bmSave);
+
+    // 弹窗内回车保存，Esc 关闭
+    if (modal) {
+      modal.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { e.stopPropagation(); bmCloseSheet(); }
+        if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); bmSave(); }
+      });
+    }
+  }
+
+  // ============================================================
+  // 首页 · 趋势折线
+  // ============================================================
   function renderLineChart() {
     const box = $('#lineChartBox');
     if (!box) return;
@@ -3004,6 +3551,7 @@
     // 导航
     $$('.nav-item').forEach((btn) => btn.addEventListener('click', () => setView(btn.dataset.nav)));
     bindAlbum();
+    bindBody();
     $('#menuBtn').addEventListener('click', openSidebar);
     $('#scrim').addEventListener('click', closeSidebar);
     $('#sidebarClose')?.addEventListener('click', closeSidebar);
