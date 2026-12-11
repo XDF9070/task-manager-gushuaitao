@@ -11,7 +11,7 @@
 (function () {
   'use strict';
 
-  var NAMES = ['顾帅涛', '帅涛', '顾同学', '帅涛同学'];
+  var NAMES = ['梁小乐'];
 
   var SUBS = [
     '今天还有 %n 项待办，先啃最硬的那块。',
@@ -131,10 +131,18 @@
     if (el.textContent !== next) el.textContent = next;
   }
 
+  function setAvatar() {
+    var el = document.getElementById('userAvatar');
+    if (!el) return;
+    if (el.title !== '梁小乐') el.title = '梁小乐';
+    if ((el.textContent || '').trim() !== '梁') el.textContent = '梁';
+  }
+
   function applyAll() {
     setGreet();
     setSub();
     setQuote();
+    setAvatar();
   }
 
   function start() {
