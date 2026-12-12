@@ -16,6 +16,24 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
+// ------------------------------------------------------------
+// 本地开发：自动加载 .env.local
+// ------------------------------------------------------------
+//   · Vercel 上环境变量由平台注入，不读文件，避免和平台值冲突
+//   · dotenv 默认不覆盖已存在的 process.env，所以命令行/平台的值优先级更高
+//   · 只读 .env.local，不读 .env，避免把别的项目的配置带进来
+if (!process.env.VERCEL) {
+  try {
+    require('dotenv').config({ path: path.join(__dirname, '.env.local') });
+  } catch (err) {
+    if (err.code === 'MODULE_NOT_FOUND') {
+      console.warn('⚠️  未安装 dotenv，.env.local 不会被自动加载（npm i dotenv）');
+    } else {
+      console.warn('⚠️  .env.local 加载失败：' + err.message);
+    }
+  }
+}
+
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', resolveTrustProxy());

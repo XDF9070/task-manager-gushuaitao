@@ -101,6 +101,10 @@ npm start
 > | `TRUST_PROXY` | 可选 | 可信代理跳数；Vercel 默认按 1 跳，本地默认 0（完全忽略 X-Forwarded-For） |
 >
 > 还需在 Supabase SQL Editor 执行一次 `supabase/security-p0.sql` 收紧 anon 权限。
+>
+> **本地开发**：把需要的变量写进项目根目录的 `.env.local`（已被 `.gitignore` 忽略），
+> `npm start` 时由 `dotenv` 自动加载，不用每次在命令行前面拼一长串环境变量。
+> Vercel 上不读该文件，变量仍由平台注入；命令行显式指定的值优先级更高，会覆盖文件里的同名项。
 
 ## 常见问题
 
