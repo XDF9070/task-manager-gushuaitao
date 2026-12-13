@@ -2,6 +2,7 @@
  * 登录态前端配套（由 main.js 注入到首页）
  *   - 顶栏「退出登录」按钮
  *   - 接口返回 401 时自动跳回登录页
+ *   - 加载首页每日文案脚本 hero-daily.js
  * 注意：这里没有任何密码，密码校验全部在后端完成
  * ============================================================ */
 (function () {
@@ -53,6 +54,13 @@
         return res;
       });
     };
+  }
+
+  // ---------- 3. 首页每日文案（问候 / 副标题 / 金句）----------
+  if (location.pathname === '/' || location.pathname === '/index.html') {
+    var daily = document.createElement('script');
+    daily.src = '/hero-daily.js';
+    document.head.appendChild(daily);
   }
 
   if (document.readyState === 'loading') {

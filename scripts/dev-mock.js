@@ -101,7 +101,23 @@ const MOCK_JS = `
     }
     if (p === '/api/tasks') {
       if (method === 'GET') return ok(clone(window.__mock.tasks));
-      if (method === 'POST') { window.__mock.created += 1; return ok([{ id: 999 }]); }
+      if (method === 'POST') {
+        window.__mock.created += 1;
+        // 真把这行塞进内存列表，才能验证「写入后出现在任务列表」
+        let b = {};
+        try { b = JSON.parse((opts && opts.body) || '{}'); } catch (_) {}
+        const row = {
+          id: 900 + window.__mock.created,
+          title: b.title || '未命名任务',
+          priority: b.priority || '中',
+          category: b.category || '学习',
+          completed: false,
+          due_date: b.dueDate || null,
+          created_at: new Date().toISOString()
+        };
+        window.__mock.tasks.unshift(row);
+        return ok([row]);
+      }
       return ok([{}]);
     }
     if (p.startsWith('/api/tasks/')) return ok([{}]);
@@ -130,6 +146,22 @@ const MOCK_JS = `
       if (mode === 'timeout') return err(502, 'AI_TIMEOUT', 'AI 服务响应超时（20 秒），请稍后重试');
       if (mode === 'net') return err(502, 'AI_NETWORK_ERROR', '无法连接 AI 服务，请检查服务器网络');
       return ok(null, { reply: '今天最该先做的是「完成软件测试课程设计报告」，它的截止日期是今天。\\n\\n1. 先花 25 分钟写完第 3 章\\n2. 再校对一遍排版\\n3. 提交前检查提交入口' , model: 'deepseek-chat' });
+    }
+    if (p === '/api/ai/plan') {
+      const mode = localStorage.getItem('mockAIMode') || 'ok';
+      if (mode === 'nokey') return err(503, 'NO_AI_KEY', '服务端未配置 AI_API_KEY，AI 助手暂不可用');
+      if (mode === 'badkey') return err(502, 'AI_AUTH_FAILED', 'AI 服务鉴权失败：API Key 无效或已过期（HTTP 401）');
+      if (mode === 'timeout') return err(504, 'AI_TIMEOUT', 'AI 服务响应超时（20 秒），请稍后重试');
+      if (mode === 'badjson') return err(502, 'AI_BAD_JSON', 'AI 这次没给出有效任务清单，换个说法再试一次');
+      // 与真实 /api/ai/plan 一致的顶层结构：{ success, tasks, model }
+      return ok(null, {
+        tasks: [
+          { title: '背六级单词 200 个', priority: '高', dueDate: '2026-12-12', description: '早上 30 分钟' },
+          { title: '精听一篇听力', priority: '中', dueDate: '2026-12-12', description: '睡前 20 分钟' },
+          { title: '写一篇六级作文', priority: '中', dueDate: null, description: '限时 30 分钟' }
+        ],
+        model: 'deepseek-chat'
+      });
     }
     return err(404, 'MOCK_404', '未模拟的接口: ' + p);
   };

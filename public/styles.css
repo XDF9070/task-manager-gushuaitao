@@ -4081,9 +4081,13 @@ body {
 
 /* ============================================================
    页面背景图（本地静态资源，不外链、不进 Storage）
-   · 固定定位的伪元素承载图片，单独虚化，不影响正文与卡片
+   · 固定定位的伪元素承载图片，不做整体虚化，保留原图清晰度
    · 图片地址集中在 --app-bg，换图只改这一行
      （换成新壁纸：把文件放到 public/assets/，把下面 url 改成新文件名即可）
+   · 清晰版改造说明：
+     原实现用 filter: blur(7px) 整体虚化 + 0.44~0.72 白蒙版，导致"图看不见、一片雾"。
+     现改为：不虚化，仅用线性蒙版压亮度，既看清图也不影响文字阅读。
+     若觉得图太抢眼，把下列 rgba 白色/黑色值整体 +0.10 即可；想更透则 -0.10。
    ============================================================ */
 :root {
   --app-bg: url("/assets/bg.jpg");
@@ -4094,17 +4098,16 @@ body { background-color: var(--bg); }
 body::before {
   content: "";
   position: fixed;              /* 固定层：滚动时背景不动，不重复、不闪 */
-  inset: -28px;                 /* 留出余量，虚化后边缘不会透出浅色缝 */
+  inset: 0;                     /* 不再需要模糊余量 */
   z-index: -1;
   pointer-events: none;
   background-image:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.44) 0%, rgba(247, 247, 252, 0.60) 55%, rgba(247, 247, 252, 0.72) 100%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.26) 0%, rgba(247, 247, 252, 0.40) 55%, rgba(247, 247, 252, 0.46) 100%),
     var(--app-bg);
   background-position: center center, center 30%;
   background-size: cover, cover;             /* cover 等比铺满，不拉伸变形 */
   background-repeat: no-repeat, no-repeat;
-  filter: blur(7px) saturate(1.02);
-  transform: scale(1.03);
+  filter: saturate(1.04);       /* 只提色，不虚化 */
 }
 
 /* 主内容区原本是不透明的 --bg，这里让出来才能看到背景；卡片仍为纯白，对比度不变 */
@@ -4112,25 +4115,30 @@ body::before {
 
 [data-theme="dark"] body::before {
   background-image:
-    linear-gradient(180deg, rgba(18, 16, 32, 0.74) 0%, rgba(13, 11, 22, 0.86) 58%, rgba(13, 11, 22, 0.90) 100%),
+    linear-gradient(180deg, rgba(18, 16, 32, 0.58) 0%, rgba(13, 11, 22, 0.72) 58%, rgba(13, 11, 22, 0.78) 100%),
     var(--app-bg);
-  filter: blur(8px) saturate(0.95) brightness(0.92);
+  filter: saturate(1.04);
 }
 
-/* 窄屏：图片细节更抢眼，蒙版加重，避免正文发花 */
+/* 窄屏：图片细节更抢眼，蒙版略加重，避免正文发花 */
 @media (max-width: 900px) {
   body::before {
-    inset: -20px;
     background-image:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.46) 0%, rgba(247, 247, 252, 0.62) 60%, rgba(247, 247, 252, 0.74) 100%),
+      linear-gradient(180deg, rgba(255, 255, 255, 0.32) 0%, rgba(247, 247, 252, 0.46) 60%, rgba(247, 247, 252, 0.52) 100%),
       var(--app-bg);
-    filter: blur(8px) saturate(1);
+    filter: saturate(1.02);
   }
 }
 
-/* 减弱动效偏好下也保持稳定（固定层不参与滚动） */
-@media (prefers-reduced-motion: reduce) {
-  body::before { transform: none; }
+/* ============================================================
+   背景让位：把番茄钟内容压到页面底部，露出背景图中央的动漫人脸
+   · 只改纵向排布，卡片尺寸、圆环、按钮与所有交互一律不动
+   · 原来两张卡片居中排在 y87~626，正好压在人脸（y120~490）上
+   ============================================================ */
+#viewPomodoro:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;      /* 内容靠下 */
 }
 
 /* ============================================================
@@ -4520,3 +4528,138 @@ body::before {
   .bm-detail-cell b { font-size: 12.5px; }
   .bm-hero-acts .btn-secondary span { font-size: 12px; }
 }
+
+#viewPomodoro .pomodoro-container { width: 100%; }
+
+/* 常见笔记本高度（1080 屏减掉浏览器与任务栏 ≈ 900~1000）卡片偏高会切到下巴，
+   这里等比压缩圆环与间距，保证人脸完整露出；只改尺寸，不改任何逻辑 */
+@media (max-height: 1000px) {
+  #viewPomodoro .pomodoro-circle {
+    width: 196px;
+    height: 196px;
+    margin-bottom: 12px;
+  }
+  #viewPomodoro .pomodoro-time b { font-size: 40px; }
+  #viewPomodoro .pomodoro-controls { margin-bottom: 14px; }
+}
+
+/* 极矮视口（<700）退回居中，避免内容超高时顶部被切掉 */
+@media (max-height: 700px) {
+  #viewPomodoro:not([hidden]) { justify-content: center; }
+}
+
+/* 其余页面：顶部多留一点背景，首行卡片不紧贴顶栏
+   仅桌面端生效，移动端内边距维持原样 */
+@media (min-width: 901px) {
+  .view { padding-top: 30px; }
+}
+
+/* ============================================================
+   AI 拆解成任务（新增，仅作用于 #viewAI 内新增元素）
+   ============================================================ */
+.ai-plan-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 0 0;
+}
+
+.ai-plan-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-2);
+  border-radius: 11px;
+  background: var(--primary-soft);
+  color: var(--primary-deep);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .2s, color .2s, border-color .2s, opacity .2s;
+}
+
+.ai-plan-btn:hover:not(:disabled) {
+  background: var(--primary);
+  color: #fff;
+  border-color: transparent;
+}
+
+.ai-plan-btn:disabled { opacity: .6; cursor: not-allowed; }
+.ai-plan-btn .icon { width: 16px; height: 16px; }
+.ai-plan-hint { font-size: 12px; color: var(--text-3); }
+
+.ai-plan-preview {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card-2);
+}
+
+.plan-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  margin-bottom: 9px;
+}
+
+.plan-tip { font-size: 12px; color: var(--text-3); }
+
+.plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.plan-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--card);
+}
+
+.plan-item.off { opacity: .45; }
+.plan-check input { width: 15px; height: 15px; accent-color: var(--primary); cursor: pointer; }
+
+.plan-title {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  border-bottom: 1px dashed transparent;
+  background: transparent;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.plan-title:focus { outline: none; border-bottom-color: var(--primary-light); }
+
+.plan-meta { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+
+.plan-pri {
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.plan-pri.high { background: var(--danger-soft); color: var(--danger); }
+.plan-pri.mid  { background: var(--warning-soft); color: var(--warning); }
+.plan-pri.low  { background: var(--success-soft); color: var(--success); }
+
+.plan-due { font-size: 11px; color: var(--text-3); }
+.plan-actions { display: flex; gap: 8px; margin-top: 11px; }
+.plan-actions .btn-primary,
+.plan-actions .btn-secondary { padding: 7px 14px; font-size: 13px; }
