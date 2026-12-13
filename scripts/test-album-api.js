@@ -20,6 +20,12 @@ const JPEG = Buffer.from(
   '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD3+iiigD//2Q==',
   'base64'
 );
+// 最小合法头：RIFF....WEBP（服务端只嗅探文件头，不解析像素）
+const WEBP = Buffer.concat([
+  Buffer.from('RIFF'), Buffer.from([0x20, 0x00, 0x00, 0x00]),
+  Buffer.from('WEBPVP8 '), Buffer.alloc(32, 0x11)
+]);
+const MOCK = (process.env.SUPABASE_URL || 'http://127.0.0.1:3300').replace(/\/+$/, '');
 
 let cookie = '';
 let pass = 0;
@@ -66,13 +72,22 @@ function signedToAbsolute(u) {
 (async () => {
   console.log(`\n=== 我的相册 · 接口测试 → ${BASE} ===\n`);
 
+  // 本地替身从空库开始，保证可重复执行；真实环境没有 /__reset，失败忽略
+  try { await fetch(`${MOCK}/__reset`); } catch (_) {}
+
   // ---------- 1. 未登录必须被拦 ----------
   const noAuth1 = await req('/api/albums');
   const noAuth2 = await req('/api/photos');
   const noAuth3 = await uploadBuf(PNG, 'image/png');
+  const noAuth4 = await req('/api/albums/11111111-1111-1111-1111-111111111111', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ album_name: 'x' }) });
+  const noAuth5 = await req('/api/albums/11111111-1111-1111-1111-111111111111/cover', { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: PNG });
+  const noAuth6 = await req('/api/albums/11111111-1111-1111-1111-111111111111/background', { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: PNG });
   ok('未登录 GET /api/albums 被拒', [401, 302].includes(noAuth1.status), `status=${noAuth1.status}`);
   ok('未登录 GET /api/photos 被拒', [401, 302].includes(noAuth2.status), `status=${noAuth2.status}`);
   ok('未登录上传被拒', [401, 302].includes(noAuth3.status), `status=${noAuth3.status}`);
+  ok('未登录重命名相册被拒', [401, 302].includes(noAuth4.status), `status=${noAuth4.status}`);
+  ok('未登录上传封面被拒', [401, 302].includes(noAuth5.status), `status=${noAuth5.status}`);
+  ok('未登录上传背景被拒', [401, 302].includes(noAuth6.status), `status=${noAuth6.status}`);
 
   // ---------- 2. 登录 ----------
   const login = await req('/api/login', {
@@ -232,6 +247,107 @@ function signedToAbsolute(u) {
     const delAlbum = await req('/api/albums/' + (await req('/api/albums')).body.data.filter((a) => a.name === '百%相册').map((a) => a.id)[0], { method: 'DELETE' });
     ok('清理 % 测试相册', delAlbum.status === 200, `status=${delAlbum.status}`);
   }
+
+  // ---------- 15. 相册封面 / 独立背景 / 重命名一致性 ----------
+  const mk = await req('/api/albums', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ album_name: '封面册' }) });
+  const cid = mk.body && mk.body.data && mk.body.data.id;
+  ok('新建「封面册」用于封面测试', mk.status === 200 && !!cid, `status=${mk.status} id=${cid}`);
+  ok('列表返回 coversReady 标记', (await req('/api/albums')).body.coversReady === true, 'ok');
+
+  const coverUrl = `/api/albums/${cid}/cover`;
+  const bgUrl = `/api/albums/${cid}/background`;
+
+  const cvBad1 = await req(coverUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: Buffer.from('hello') });
+  ok('封面非图片类型 415', cvBad1.status === 415 && cvBad1.body.code === 'UNSUPPORTED_TYPE', `status=${cvBad1.status}`);
+  const cvBad2 = await req(coverUrl, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: Buffer.from('not a real png at all....') });
+  ok('封面伪造文件头 415', cvBad2.status === 415 && cvBad2.body.code === 'INVALID_IMAGE', `status=${cvBad2.status}`);
+  const cvBad3 = await req(coverUrl, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: JPEG });
+  ok('封面声明类型与内容不一致 415', cvBad3.status === 415 && cvBad3.body.code === 'TYPE_MISMATCH', `status=${cvBad3.status}`);
+  const cvBig = await req(coverUrl, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: Buffer.concat([PNG, Buffer.alloc(9 * 1024 * 1024, 1)]) });
+  ok('封面超过 8MB 被拒 413', cvBig.status === 413, `status=${cvBig.status}`);
+
+  const cv1 = await req(coverUrl, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: PNG });
+  ok('上传封面成功且返回 signed URL', cv1.status === 200 && /object\/sign\//.test(cv1.body.url || ''), `status=${cv1.status}`);
+  ok('封面响应不含 cover_path', !JSON.stringify(cv1.body).includes('cover_path'), 'ok');
+
+  const cv2 = await req(coverUrl, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: JPEG });
+  ok('更换封面 replaced/旧对象已删', cv2.status === 200 && cv2.body.replaced === true && cv2.body.oldRemoved === true, `replaced=${cv2.body.replaced} oldRemoved=${cv2.body.oldRemoved}`);
+
+  const bg1 = await req(bgUrl, { method: 'POST', headers: { 'Content-Type': 'image/webp' }, body: WEBP });
+  ok('上传独立背景成功（webp）', bg1.status === 200 && /object\/sign\//.test(bg1.body.url || ''), `status=${bg1.status}`);
+
+  const alC = await req('/api/albums');
+  const cRow = (alC.body.data || []).find((a) => a.id === cid);
+  ok('列表带 coverUrl / backgroundUrl / updatedAt', !!cRow && !!cRow.coverUrl && !!cRow.backgroundUrl && !!cRow.updatedAt,
+    JSON.stringify({ cover: !!cRow && !!cRow.coverUrl, bg: !!cRow && !!cRow.backgroundUrl }));
+  ok('列表不下发存储路径字段', !JSON.stringify(alC.body).includes('cover_path') && !JSON.stringify(alC.body).includes('background_path'), 'ok');
+
+  const bgDel = await req(bgUrl, { method: 'DELETE' });
+  ok('移除背景成功并删除对象', bgDel.status === 200 && bgDel.body.removed === true && bgDel.body.storageDeleted === true, `removed=${bgDel.body.removed}`);
+  const alC2 = await req('/api/albums');
+  ok('移除后 backgroundUrl 为 null', ((alC2.body.data || []).find((a) => a.id === cid) || {}).backgroundUrl === null, 'ok');
+
+  // 重命名：级联 + 冲突 + 幂等
+  const rn = await req(`/api/albums/${cid}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ album_name: '封面册改名' }) });
+  ok('重命名相册成功', rn.status === 200 && rn.body.data && rn.body.data.name === '封面册改名', `status=${rn.status} name=${rn.body.data && rn.body.data.name}`);
+  const alR = await req('/api/albums');
+  ok('重命名后列表只保留新名', (alR.body.data || []).some((a) => a.name === '封面册改名') && !(alR.body.data || []).some((a) => a.name === '封面册'), 'ok');
+
+  const rnSame = await req(`/api/albums/${cid}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ album_name: '封面册改名' }) });
+  ok('改成同名视为幂等（unchanged）', rnSame.status === 200 && rnSame.body.unchanged === true, `status=${rnSame.status}`);
+
+  await req('/api/albums', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ album_name: '占位册' }) });
+  const rnDup = await req(`/api/albums/${cid}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ album_name: '占位册' }) });
+  ok('改成已存在的名字 409', rnDup.status === 409 && rnDup.body.code === 'DUPLICATE_ALBUM', `status=${rnDup.status}`);
+  const alDup = await req('/api/albums');
+  ok('409 后原相册名未被破坏', (alDup.body.data || []).some((a) => a.name === '封面册改名'), 'ok');
+
+  const rnBad = await req('/api/albums/not-a-uuid', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ album_name: 'x' }) });
+  ok('非法 id 重命名返回 404 而非 5xx', rnBad.status === 404, `status=${rnBad.status}`);
+  const rnInv = await req(`/api/albums/${cid}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ album_name: '  ' }) });
+  ok('空相册名 400', rnInv.status === 400 && rnInv.body.code === 'INVALID_ALBUM', `status=${rnInv.status}`);
+
+  const cvDel = await req(coverUrl, { method: 'DELETE' });
+  ok('移除封面成功', cvDel.status === 200 && cvDel.body.removed === true, `removed=${cvDel.body.removed}`);
+  const alC3 = await req('/api/albums');
+  ok('移除后 coverUrl 为 null', ((alC3.body.data || []).find((a) => a.id === cid) || {}).coverUrl === null, 'ok');
+
+  // 回滚：照片已改名、相册行更新失败 → 照片必须被改回
+  const up1 = await uploadBuf(PNG, 'image/png', { name: '回滚用.png', album: '封面册改名' });
+  ok('回滚测试准备：相册内 1 张照片', up1.status === 201, `status=${up1.status}`);
+
+  const toggle = async (on) => {
+    try { const r = await fetch(`${MOCK}/__fail?albumsPatch=${on ? 1 : 0}`); return r.ok; } catch (_) { return false; }
+  };
+  const canFault = await toggle(true);
+  if (canFault) {
+    const rnFail = await req(`/api/albums/${cid}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ album_name: '回滚目标名' }) });
+    ok('相册改名失败时返回 5xx 且声明已回滚', rnFail.status >= 500 && /回滚/.test(String(rnFail.body && rnFail.body.message)),
+      `status=${rnFail.status} msg=${rnFail.body && rnFail.body.message}`);
+    const afterFail = await req('/api/photos?album=' + encodeURIComponent('封面册改名'));
+    ok('失败后照片仍挂在原相册名下（回滚生效）', afterFail.body.data.length === 1, `count=${afterFail.body.data.length}`);
+    const alFail = await req('/api/albums');
+    ok('失败后相册仍是旧名、未出现新名',
+      (alFail.body.data || []).some((a) => a.name === '封面册改名') && !(alFail.body.data || []).some((a) => a.name === '回滚目标名'), 'ok');
+    await toggle(false);
+  } else {
+    ok('相册改名失败时返回 5xx 且声明已回滚', false, '无法连接替身故障开关');
+  }
+
+  // 删除相册：清理封面对象 + 照片转未分类
+  const cv3 = await req(coverUrl, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: PNG });
+  ok('删册前重新设置封面', cv3.status === 200 && !!cv3.body.url, `status=${cv3.status}`);
+  const delC = await req(`/api/albums/${cid}`, { method: 'DELETE' });
+  ok('删除相册时一并清理封面对象', delC.status === 200 && delC.body.assetsRemoved >= 1 && delC.body.assetsDeleted === true,
+    `assets=${delC.body.assetsRemoved} deleted=${delC.body.assetsDeleted}`);
+  const allPh = await req('/api/photos');
+  ok('删册后照片本身未被删除（转未分类）',
+    (allPh.body.data || []).some((p) => p.name === '回滚用.png' && p.albumName === '未分类'), `total=${(allPh.body.data || []).length}`);
+
+  // 清理占位册
+  const alEnd = await req('/api/albums');
+  const phId = ((alEnd.body.data || []).find((a) => a.name === '占位册') || {}).id;
+  if (phId) await req(`/api/albums/${phId}`, { method: 'DELETE' });
 
   console.log(`\n=== ${pass}/${results.length} PASS ===`);
   const failed = results.filter((r) => !r.cond);

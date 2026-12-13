@@ -695,14 +695,19 @@ app.delete('/api/categories/:id', wrap(async (req, res) => {
 // 我的相册
 //   元数据在 PostgreSQL（albums / photos），图片文件在私有 Storage bucket
 //
-//   GET    /api/albums              相册列表（含每册张数）
-//   POST   /api/albums              新建相册
-//   DELETE /api/albums/:id          删除相册（照片转为「未分类」，不删文件）
-//   GET    /api/photos?album=&sort  照片列表（附短时 signed URL）
-//   POST   /api/photos              上传照片（原始二进制体，不用 multipart）
-//   PATCH  /api/photos/:id          改名 / 备注 / 移动到其它相册
-//   DELETE /api/photos/:id          删除照片（先删存储对象，再删元数据）
-//   POST   /api/photos/sign         批量换新的 signed URL（过期后刷新）
+//   GET    /api/albums                    相册列表（张数 + 封面/背景 signed URL）
+//   POST   /api/albums                    新建相册
+//   PATCH  /api/albums/:id                重命名相册（级联照片 album_name，失败回滚）
+//   DELETE /api/albums/:id                删除相册（照片转「未分类」，清理封面/背景对象）
+//   POST   /api/albums/:id/cover          上传/更换封面（同一私有桶，cover/ 前缀）
+//   DELETE /api/albums/:id/cover          移除封面（回落默认封面）
+//   POST   /api/albums/:id/background     上传/更换相册背景（bg/ 前缀）
+//   DELETE /api/albums/:id/background     移除背景（回落默认背景）
+//   GET    /api/photos?album=&sort        照片列表（附短时 signed URL）
+//   POST   /api/photos                    上传照片（原始二进制体，不用 multipart）
+//   PATCH  /api/photos/:id                改名 / 备注 / 移动到其它相册
+//   DELETE /api/photos/:id                删除照片（先删存储对象，再删元数据）
+//   POST   /api/photos/sign               批量换新的 signed URL（过期后刷新）
 //
 //   安全要点：
 //     1. 全部走 main.js 的登录鉴权闸门，未登录一律 401，本文件不再自带 auth
@@ -782,6 +787,85 @@ function albumFolder(name) {
   return 'a/' + h;
 }
 
+// 封面/背景与照片同桶，用前缀区分，避免新建 bucket 或新增 storage 策略
+function albumAssetFolder(kind, albumName) {
+  const h = crypto.createHash('sha1').update(String(albumName || ALBUM_NONE)).digest('hex').slice(0, 10);
+  return (kind === 'background' ? 'bg/' : 'cover/') + h;
+}
+
+// 新列未迁移时 PostgREST 会报 42703 / PGRST204，据此给出明确的迁移提示
+function isMissingColumn(err) {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || err);
+  return code === '42703' || code === 'PGRST204' || /column .* does not exist/i.test(msg) || /schema cache/i.test(msg);
+}
+
+// 图片上传的公共校验：声明类型 → 文件头 → 类型一致 → 大小。
+// 照片、封面、背景共用同一套，杜绝「只靠前端声明」的绕过。
+function checkImageBody(req) {
+  const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const extByCt = PHOTO_CT_TO_EXT[ct];
+  if (!extByCt) return { err: { status: 415, code: 'UNSUPPORTED_TYPE', message: '仅支持 JPG / JPEG / PNG / WebP 图片' } };
+
+  const buf = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!buf || !buf.length) return { err: { status: 400, code: 'EMPTY_FILE', message: '没有收到图片数据' } };
+  if (buf.length > ALBUM_MAX_BYTES) {
+    return { err: { status: 413, code: 'FILE_TOO_LARGE', message: `单张图片不能超过 ${ALBUM_MAX_MB} MB` } };
+  }
+
+  const sniffed = sniffImageExt(buf);
+  if (!sniffed) return { err: { status: 415, code: 'INVALID_IMAGE', message: '文件内容不是有效的 JPG / PNG / WebP 图片' } };
+  if (sniffed !== extByCt) return { err: { status: 415, code: 'TYPE_MISMATCH', message: '声明的图片类型与实际内容不一致' } };
+
+  return { buf, ext: sniffed };
+}
+
+// 相册行更新：updated_at 是 v6 新增列，未迁移时自动去掉该字段再试一次，
+// 保证「没跑 v6」时只有封面/背景不可用，重命名等既有能力不受影响。
+async function updateAlbumRow(id, patch) {
+  let r = await supabase.from('albums').update(patch).eq('id', id).select();
+  if (r && r.error && isMissingColumn(r.error) && Object.prototype.hasOwnProperty.call(patch, 'updated_at')) {
+    const p2 = Object.assign({}, patch);
+    delete p2.updated_at;
+    r = await supabase.from('albums').update(p2).eq('id', id).select();
+  }
+  return r;
+}
+
+// 统一的相册出参（signed URL，不下发存储路径）
+async function albumPayload(id) {
+  const { data, error } = await supabase.from('albums').select('*').eq('id', id).limit(1);
+  if (error || !data || !data.length) return null;
+  const a = data[0];
+  const urlMap = await signPhotoPaths([a.cover_path, a.background_path].filter(Boolean));
+  const { data: ph } = await supabase.from('photos').select('id').eq('album_name', a.album_name);
+  return {
+    id: a.id,
+    name: a.album_name,
+    count: (ph || []).length,
+    createdAt: a.created_at,
+    updatedAt: a.updated_at || a.created_at,
+    coverUrl: a.cover_path ? urlMap.get(a.cover_path) || null : null,
+    backgroundUrl: a.background_path ? urlMap.get(a.background_path) || null : null,
+    virtual: false
+  };
+}
+
+// 删除存储对象（尽力而为，失败只记日志，不影响主流程）
+async function removeObjects(paths) {
+  const list = (paths || []).filter(Boolean);
+  if (!list.length) return { deleted: true, error: null };
+  try {
+    const r = await supabase.storage.from(ALBUM_BUCKET).remove(list);
+    if (r && r.error) { logAlbumErr('storage.remove', r.error); return { deleted: false, error: '存储对象清理失败（详情见服务端日志）' }; }
+    return { deleted: true, error: null };
+  } catch (e) {
+    logAlbumErr('storage.remove', e);
+    return { deleted: false, error: '存储对象清理失败（详情见服务端日志）' };
+  }
+}
+
 function storageIsMissingBucket(err) {
   return /bucket/i.test(String(err && (err.message || err)) || '');
 }
@@ -842,25 +926,62 @@ app.get('/api/albums', wrap(async (req, res) => {
   });
 
   let albums = [];
+  let coversReady = false;
   if (caps.tables.albums) {
+    // 显式探测 v6 列：相册表为空时不能靠“行里有没有字段”判断，否则会误报未迁移
+    const probe = await supabase.from('albums').select('cover_path,background_path').limit(1);
+    coversReady = !probe.error;
+
     const { data, error: e2 } = await supabase.from('albums').select('*').order('created_at', { ascending: true });
     if (e2) { logAlbumErr('albums.list', e2); return failDb(res, '相册列表读取失败，请稍后重试'); }
-    albums = (data || []).map((a) => ({
-      id: a.id, name: a.album_name, count: counts.get(a.album_name) || 0, createdAt: a.created_at, virtual: false
-    }));
+    albums = (data || []).map((a) => {
+      return {
+        id: a.id,
+        name: a.album_name,
+        count: counts.get(a.album_name) || 0,
+        createdAt: a.created_at,
+        updatedAt: a.updated_at || a.created_at,
+        // 路径只用于服务端签名，出参前会剔除
+        coverPath: a.cover_path || null,
+        backgroundPath: a.background_path || null,
+        virtual: false
+      };
+    });
     // 历史照片里的相册名可能没登记进 albums 表，补成虚拟项，避免照片「消失」
     counts.forEach((n, k) => {
-      if (!albums.some((a) => a.name === k)) albums.push({ id: null, name: k, count: n, createdAt: null, virtual: true });
+      if (!albums.some((a) => a.name === k)) {
+        albums.push({ id: null, name: k, count: n, createdAt: null, updatedAt: null, coverPath: null, backgroundPath: null, virtual: true });
+      }
     });
   } else {
-    albums = Array.from(counts.entries()).map(([name, count]) => ({ id: null, name, count, createdAt: null, virtual: true }));
+    albums = Array.from(counts.entries()).map(([name, count]) => (
+      { id: null, name, count, createdAt: null, updatedAt: null, coverPath: null, backgroundPath: null, virtual: true }
+    ));
   }
+
+  // 封面/背景一次批量签名，避免每个相册一次请求
+  const assetPaths = albums.reduce((acc, a) => {
+    if (a.coverPath) acc.push(a.coverPath);
+    if (a.backgroundPath) acc.push(a.backgroundPath);
+    return acc;
+  }, []);
+  const assetMap = await signPhotoPaths(assetPaths);
 
   res.json({
     success: true,
-    data: albums,
+    data: albums.map((a) => ({
+      id: a.id,
+      name: a.name,
+      count: a.count,
+      createdAt: a.createdAt,
+      updatedAt: a.updatedAt,
+      virtual: a.virtual,
+      coverUrl: a.coverPath ? assetMap.get(a.coverPath) || null : null,
+      backgroundUrl: a.backgroundPath ? assetMap.get(a.backgroundPath) || null : null
+    })),
     total: (rows || []).length,
     albumCount: albums.length,
+    coversReady,
     bucket: ALBUM_BUCKET,
     maxMB: ALBUM_MAX_MB,
     signTTL: ALBUM_SIGN_TTL
@@ -888,16 +1009,184 @@ app.post('/api/albums', wrap(async (req, res) => {
   res.json({ success: true, data: { id: a && a.id, name: a && a.album_name, count: 0, createdAt: a && a.created_at, virtual: false } });
 }));
 
+// 重命名相册：照片按 album_name 过滤，因此必须同步照片的 album_name，
+// 两步之间任何一步失败都要回滚，不允许留下「册改了、照片还在旧名」的半成品。
+app.patch('/api/albums/:id', wrap(async (req, res) => {
+  const caps = await detectCapabilities();
+  if (!caps.tables.albums) return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库缺少 albums 表：请执行 supabase/migration-v4-album.sql');
+  if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '相册不存在');
+  const id = req.params.id;
+
+  const { data: before, error: readErr } = await supabase.from('albums').select('*').eq('id', id).limit(1);
+  if (readErr) { logAlbumErr('albums.rename.read', readErr); return failDb(res, '重命名失败，请稍后重试'); }
+  if (!before || !before.length) return fail(res, 404, 'NOT_FOUND', '相册不存在');
+  const oldName = before[0].album_name;
+
+  const body = req.body || {};
+  const raw = body.album_name !== undefined ? body.album_name : body.name;
+  const newName = cleanText(raw, 24);
+  if (!newName) return fail(res, 400, 'INVALID_ALBUM', '相册名称不能为空（最多 24 字）');
+  if (/[\\/:*?"<>|]/.test(newName)) return fail(res, 400, 'INVALID_ALBUM', '相册名称不能包含 \\ / : * ? " < > |');
+
+  if (newName === oldName) {
+    const same = await albumPayload(id);
+    return res.json({ success: true, data: same, unchanged: true });
+  }
+
+  // 先查重名，避免照片已改完才发现相册名冲突
+  const { data: dup, error: dupErr } = await supabase.from('albums').select('id').eq('album_name', newName).limit(1);
+  if (dupErr) { logAlbumErr('albums.rename.dup', dupErr); return failDb(res, '重命名失败，请稍后重试'); }
+  if (dup && dup.length && String(dup[0].id) !== String(id)) {
+    return fail(res, 409, 'DUPLICATE_ALBUM', '同名相册已存在');
+  }
+
+  // 第一步：把该册照片的 album_name 改成新名（单条 UPDATE 原子执行）
+  let movedIds = [];
+  if (caps.tables.photos) {
+    const { data: hit, error: upErr } = await supabase.from('photos')
+      .update({ album_name: newName }).eq('album_name', oldName).select('id');
+    if (upErr) {
+      logAlbumErr('albums.rename.photos', upErr);
+      return failDb(res, '相册内照片同步改名失败，相册未改动');
+    }
+    movedIds = (hit || []).map((r) => r.id);
+  }
+
+  // 第二步：改相册行
+  const { error: e2 } = await updateAlbumRow(id, { album_name: newName, updated_at: new Date().toISOString() });
+  if (e2) {
+    // 回滚第一步，失败要在响应里如实说明，不能装作成功
+    let rollbackOk = true;
+    if (movedIds.length) {
+      const { error: rbErr } = await supabase.from('photos').update({ album_name: oldName }).in('id', movedIds);
+      if (rbErr) { logAlbumErr('albums.rename.rollback', rbErr); rollbackOk = false; }
+    }
+    if (/duplicate|unique/i.test(String(e2.message))) {
+      return fail(res, 409, 'DUPLICATE_ALBUM', rollbackOk ? '同名相册已存在，已回滚' : '同名相册已存在，且照片回滚未完成，请检查数据');
+    }
+    logAlbumErr('albums.rename', e2);
+    return failDb(res, rollbackOk ? '重命名失败，已回滚，未产生改动' : '相册改名失败，且照片回滚未完成，请检查相册数据');
+  }
+
+  const data = await albumPayload(id);
+  res.json({ success: true, data, movedPhotos: movedIds.length, oldName });
+}));
+
+// 封面 / 背景：与照片同一套校验、同一个私有桶，只是对象前缀不同。
+// 顺序固定为「先传新 → 更新库 → 再删旧」，任何一步失败都不会让相册失去图片。
+function albumAssetHandlers(kind) {
+  const isCover = kind === 'cover';
+  const PATH_COL = isCover ? 'cover_path' : 'background_path';
+  const TYPE_COL = isCover ? 'cover_type' : 'background_type';
+  const LABEL = isCover ? '封面' : '背景';
+  const MIGRATION_MSG = '数据库缺少相册封面/背景字段：请执行 supabase/migration-v6-album-covers.sql';
+
+  const readAlbum = async (id) => {
+    const { data, error } = await supabase.from('albums').select('*').eq('id', id).limit(1);
+    return { row: data && data.length ? data[0] : null, error };
+  };
+
+  return {
+    upload: wrap(async (req, res) => {
+      const caps = await detectCapabilities();
+      if (!caps.tables.albums) return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库缺少 albums 表：请执行 supabase/migration-v4-album.sql');
+      if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '相册不存在');
+
+      const { row, error } = await readAlbum(req.params.id);
+      if (error) { logAlbumErr(`albums.${kind}.read`, error); return failDb(res, `${LABEL}上传失败，请稍后重试`); }
+      if (!row) return fail(res, 404, 'NOT_FOUND', '相册不存在');
+
+      const check = checkImageBody(req);
+      if (check.err) return fail(res, check.err.status, check.err.code, check.err.message);
+
+      const objectPath = `${albumAssetFolder(kind, row.album_name)}/${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${check.ext}`;
+      const { error: upErr } = await supabase.storage.from(ALBUM_BUCKET).upload(objectPath, check.buf, {
+        contentType: PHOTO_EXT_TO_CT[check.ext],
+        upsert: false,
+        cacheControl: '3600'
+      });
+      if (upErr) {
+        if (storageIsMissingBucket(upErr)) {
+          return fail(res, 503, 'ALBUM_BUCKET_MISSING', `Storage 中还没有私有 bucket「${ALBUM_BUCKET}」，请先执行 supabase/migration-v4-album.sql`);
+        }
+        logAlbumErr(`albums.${kind}.storage`, upErr);
+        return failStorage(res, `${LABEL}上传失败，请稍后重试`);
+      }
+
+      const patch = { updated_at: new Date().toISOString() };
+      patch[PATH_COL] = objectPath;
+      patch[TYPE_COL] = PHOTO_EXT_TO_CT[check.ext];
+      const { error: dbErr } = await updateAlbumRow(req.params.id, patch);
+      if (dbErr) {
+        // 库没写进去 → 把刚传的对象删掉，不留孤儿
+        await removeObjects([objectPath]);
+        if (isMissingColumn(dbErr)) return fail(res, 503, 'ALBUM_COVER_MIGRATION', MIGRATION_MSG);
+        logAlbumErr(`albums.${kind}.update`, dbErr);
+        return failDb(res, `${LABEL}保存失败，请稍后重试`);
+      }
+
+      const oldPath = row[PATH_COL];
+      let oldRemoved = null;
+      if (oldPath && oldPath !== objectPath) {
+        const r = await removeObjects([oldPath]);
+        oldRemoved = r.deleted;
+      }
+
+      const urlMap = await signPhotoPaths([objectPath]);
+      res.json({
+        success: true,
+        url: urlMap.get(objectPath) || null,
+        expiresIn: ALBUM_SIGN_TTL,
+        replaced: !!oldPath,
+        oldRemoved
+      });
+    }),
+
+    remove: wrap(async (req, res) => {
+      const caps = await detectCapabilities();
+      if (!caps.tables.albums) return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库缺少 albums 表：请执行 supabase/migration-v4-album.sql');
+      if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '相册不存在');
+
+      const { row, error } = await readAlbum(req.params.id);
+      if (error) { logAlbumErr(`albums.${kind}.remove.read`, error); return failDb(res, `${LABEL}移除失败，请稍后重试`); }
+      if (!row) return fail(res, 404, 'NOT_FOUND', '相册不存在');
+
+      const patch = { updated_at: new Date().toISOString() };
+      patch[PATH_COL] = null;
+      patch[TYPE_COL] = null;
+      const { error: dbErr } = await updateAlbumRow(req.params.id, patch);
+      if (dbErr) {
+        if (isMissingColumn(dbErr)) return fail(res, 503, 'ALBUM_COVER_MIGRATION', MIGRATION_MSG);
+        logAlbumErr(`albums.${kind}.clear`, dbErr);
+        return failDb(res, `${LABEL}移除失败，请稍后重试`);
+      }
+
+      const oldPath = row[PATH_COL];
+      const r = await removeObjects([oldPath]);
+      res.json({ success: true, removed: !!oldPath, storageDeleted: r.deleted, storageError: r.error });
+    })
+  };
+}
+
+const albumCover = albumAssetHandlers('cover');
+const albumBackground = albumAssetHandlers('background');
+
+app.post('/api/albums/:id/cover', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES + 64 * 1024 }), albumCover.upload);
+app.delete('/api/albums/:id/cover', albumCover.remove);
+app.post('/api/albums/:id/background', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES + 64 * 1024 }), albumBackground.upload);
+app.delete('/api/albums/:id/background', albumBackground.remove);
+
 // 删除相册：里面的照片转为「未分类」，文件与照片元数据都不删
 app.delete('/api/albums/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.albums) return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库缺少 albums 表');
   if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '相册不存在');
 
-  const { data: before, error: readErr } = await supabase.from('albums').select('album_name').eq('id', req.params.id).limit(1);
+  const { data: before, error: readErr } = await supabase.from('albums').select('*').eq('id', req.params.id).limit(1);
   if (readErr) { logAlbumErr('albums.delete.read', readErr); return failDb(res, '删除相册失败，请稍后重试'); }
   if (!before || !before.length) return fail(res, 404, 'NOT_FOUND', '相册不存在');
-  const name = before[0].album_name;
+  const row = before[0];
+  const name = row.album_name;
 
   // 先把照片迁到「未分类」，迁移失败就中止：绝不能在照片没迁走时把相册行删掉，
   // 否则会留下 album_id 已空、album_name 仍指向旧册的「幽灵分类」。
@@ -912,7 +1201,18 @@ app.delete('/api/albums/:id', wrap(async (req, res) => {
 
   const { error } = await supabase.from('albums').delete().eq('id', req.params.id);
   if (error) { logAlbumErr('albums.delete', error); return failDb(res, '删除相册失败，请稍后重试'); }
-  res.json({ success: true, movedPhotos: moved, targetAlbum: ALBUM_NONE });
+
+  // 册已删除，再把该册的封面/背景对象清掉（照片对象保留，因为照片本身还在）
+  const assets = [row.cover_path, row.background_path].filter(Boolean);
+  const assetRes = await removeObjects(assets);
+
+  res.json({
+    success: true,
+    movedPhotos: moved,
+    targetAlbum: ALBUM_NONE,
+    assetsRemoved: assets.length,
+    assetsDeleted: assetRes.deleted
+  });
 }));
 
 app.get('/api/photos', wrap(async (req, res) => {
@@ -950,19 +1250,10 @@ app.post('/api/photos', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES +
     return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库尚未执行相册迁移：请在 Supabase 执行 supabase/migration-v4-album.sql');
   }
 
-  const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-  const extByCt = PHOTO_CT_TO_EXT[ct];
-  if (!extByCt) return fail(res, 415, 'UNSUPPORTED_TYPE', '仅支持 JPG / JPEG / PNG / WebP 图片');
-
-  const buf = Buffer.isBuffer(req.body) ? req.body : null;
-  if (!buf || !buf.length) return fail(res, 400, 'EMPTY_FILE', '没有收到图片数据');
-  if (buf.length > ALBUM_MAX_BYTES) {
-    return fail(res, 413, 'FILE_TOO_LARGE', `单张图片不能超过 ${ALBUM_MAX_MB} MB`);
-  }
-
-  const sniffed = sniffImageExt(buf);
-  if (!sniffed) return fail(res, 415, 'INVALID_IMAGE', '文件内容不是有效的 JPG / PNG / WebP 图片');
-  if (sniffed !== extByCt) return fail(res, 415, 'TYPE_MISMATCH', '声明的图片类型与实际内容不一致');
+  const check = checkImageBody(req);
+  if (check.err) return fail(res, check.err.status, check.err.code, check.err.message);
+  const buf = check.buf;
+  const sniffed = check.ext;
 
   // 注意：Express 已经对 query 做过一次解码，这里不能再 decodeURIComponent，
   // 否则文件名里出现裸 % 会抛 URIError 变成 500（例如「进度100%.png」）

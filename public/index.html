@@ -588,74 +588,133 @@
 
     <!-- ========== 我的相册 ========== -->
     <section class="view" id="viewAlbum" hidden>
-      <!-- 顶部标题条 -->
-      <div class="album-hero">
-        <div class="album-hero-text">
-          <h2>我的相册</h2>
-          <p>照片存放在私有存储里，只有登录后通过短时签名地址才能查看</p>
-        </div>
-        <div class="album-hero-acts">
-          <button class="btn-secondary" id="albumNewBtn"><svg class="icon"><use href="#i-plus"/></svg><span>新建相册</span></button>
-          <button class="btn-primary" id="albumUploadBtn"><svg class="icon"><use href="#i-upload"/></svg><span>上传照片</span></button>
-        </div>
-      </div>
 
-      <!-- 统计卡 -->
-      <div class="album-stats">
-        <div class="album-stat">
-          <span class="album-stat-label">照片总数</span>
-          <b class="album-stat-value" id="albumPhotoCount">0</b>
-          <span class="album-stat-sub">张</span>
-        </div>
-        <div class="album-stat">
-          <span class="album-stat-label">相册分类</span>
-          <b class="album-stat-value" id="albumCount">0</b>
-          <span class="album-stat-sub">个</span>
-        </div>
-        <div class="album-stat">
-          <span class="album-stat-label">最近上传</span>
-          <b class="album-stat-value album-stat-value-sm" id="albumLatest">—</b>
-        </div>
-      </div>
-
-      <!-- 照片网格 -->
-      <div class="card album-card">
-        <div class="card-head album-card-head">
-          <h3 id="albumGridTitle">全部照片</h3>
-          <div class="album-toolbar">
-            <div class="album-chips" id="albumChips"></div>
-            <select class="album-sort" id="albumSort" aria-label="排序方式">
-              <option value="desc">最新上传优先</option>
-              <option value="asc">最早上传优先</option>
-            </select>
+      <!-- ---------- 面板 A：相册列表 ---------- -->
+      <div id="albumListView">
+        <div class="album-hero">
+          <div class="album-hero-text">
+            <h2>我的相册</h2>
+            <p>每个相册都有独立封面与背景；照片存放在私有存储里，只有登录后通过短时签名地址才能查看</p>
+          </div>
+          <div class="album-hero-acts">
+            <button class="btn-secondary" id="albumNewBtn"><svg class="icon"><use href="#i-plus"/></svg><span>新建相册</span></button>
+            <button class="btn-primary" id="albumUploadBtn"><svg class="icon"><use href="#i-upload"/></svg><span>上传照片</span></button>
           </div>
         </div>
 
-        <div id="albumBanner" class="db-banner" hidden>
-          <p id="albumBannerText"></p>
+        <!-- 统计卡 -->
+        <div class="album-stats">
+          <div class="album-stat">
+            <span class="album-stat-label">照片总数</span>
+            <b class="album-stat-value" id="albumPhotoCount">0</b>
+            <span class="album-stat-sub">张</span>
+          </div>
+          <div class="album-stat">
+            <span class="album-stat-label">相册分类</span>
+            <b class="album-stat-value" id="albumCount">0</b>
+            <span class="album-stat-sub">个</span>
+          </div>
+          <div class="album-stat">
+            <span class="album-stat-label">最近上传</span>
+            <b class="album-stat-value album-stat-value-sm" id="albumLatest">—</b>
+          </div>
         </div>
 
-        <div class="album-grid" id="albumGrid"></div>
+        <!-- 相册卡片列表 -->
+        <div class="card album-card">
+          <div class="card-head album-card-head">
+            <h3>相册<span class="card-sub" id="albumListHint"></span></h3>
+            <div class="album-toolbar">
+              <select class="album-sort" id="albumSort" aria-label="照片排序方式">
+                <option value="desc">最新上传优先</option>
+                <option value="asc">最早上传优先</option>
+              </select>
+            </div>
+          </div>
 
-        <div class="album-empty" id="albumEmpty" hidden>
-          <svg class="icon album-empty-icon"><use href="#i-photo"/></svg>
-          <b>相册还是空的</b>
-          <p>点右上角「上传照片」，支持 JPG / PNG / WebP，可一次选多张</p>
+          <div id="albumBanner" class="db-banner" hidden>
+            <p id="albumBannerText"></p>
+          </div>
+
+          <div class="album-cards" id="albumCards"></div>
+
+          <div class="album-empty" id="albumListEmpty" hidden>
+            <svg class="icon album-empty-icon"><use href="#i-photo"/></svg>
+            <b>还没有相册</b>
+            <p>点右上角「新建相册」，之后可以给每个相册单独设置封面和背景</p>
+          </div>
+
+          <div class="album-loading" id="albumListLoading" hidden>
+            <span class="album-spinner" aria-hidden="true"></span>
+            <span>正在加载相册…</span>
+          </div>
         </div>
 
-        <div class="album-loading" id="albumLoading" hidden>
-          <span class="album-spinner" aria-hidden="true"></span>
-          <span>正在加载照片…</span>
+        <!-- 最近上传 -->
+        <div class="card album-recent-card" id="albumRecentCard" hidden>
+          <div class="card-head"><h3>最近上传</h3><span class="card-sub" id="albumRecentHint"></span></div>
+          <div class="album-recent" id="albumRecent"></div>
         </div>
       </div>
 
-      <!-- 最近上传 -->
-      <div class="card album-recent-card" id="albumRecentCard" hidden>
-        <div class="card-head"><h3>最近上传</h3><span class="card-sub" id="albumRecentHint"></span></div>
-        <div class="album-recent" id="albumRecent"></div>
+      <!-- ---------- 面板 B：相册详情 ---------- -->
+      <div id="albumDetailView" hidden>
+        <!-- 该相册的独立背景（整页，带蒙层；未设置时不激活，沿用系统背景） -->
+        <div class="album-detail-bg" id="albumDetailBg" aria-hidden="true"></div>
+
+        <div class="album-detail-bar">
+          <button class="btn-secondary btn-sm" id="albumBackBtn"><svg class="icon"><use href="#i-left"/></svg><span>返回相册</span></button>
+          <div class="album-detail-title">
+            <b id="albumDetailName">—</b>
+            <span id="albumDetailMeta"></span>
+          </div>
+          <div class="album-detail-acts">
+            <button class="btn-secondary btn-sm" id="albumManageBtn"><svg class="icon"><use href="#i-edit"/></svg><span>相册设置</span></button>
+            <button class="btn-danger btn-sm" id="albumDetailDelBtn"><svg class="icon"><use href="#i-trash"/></svg><span>删除相册</span></button>
+          </div>
+        </div>
+
+        <!-- 封面 + 名称 -->
+        <div class="album-detail-hero" id="albumDetailHero">
+          <div class="album-detail-hero-inner">
+            <div class="album-detail-cover" id="albumDetailCover"></div>
+            <div class="album-detail-hero-text">
+              <h3 id="albumDetailHeadline">—</h3>
+              <p id="albumDetailSub"></p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card album-card">
+          <div class="card-head album-card-head">
+            <h3 id="albumGridTitle">照片</h3>
+            <div class="album-toolbar">
+              <button class="btn-primary btn-sm" id="albumDetailUploadBtn"><svg class="icon"><use href="#i-upload"/></svg><span>上传照片</span></button>
+              <select class="album-sort" id="albumDetailSort" aria-label="照片排序方式">
+                <option value="desc">最新上传优先</option>
+                <option value="asc">最早上传优先</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="album-grid" id="albumGrid"></div>
+
+          <div class="album-empty" id="albumEmpty" hidden>
+            <svg class="icon album-empty-icon"><use href="#i-photo"/></svg>
+            <b>这个相册还是空的</b>
+            <p>点右上角「上传照片」，支持 JPG / PNG / WebP，可一次选多张</p>
+          </div>
+
+          <div class="album-loading" id="albumLoading" hidden>
+            <span class="album-spinner" aria-hidden="true"></span>
+            <span>正在加载照片…</span>
+          </div>
+        </div>
       </div>
 
       <input type="file" id="albumFileInput" accept="image/jpeg,image/png,image/webp" multiple hidden>
+      <input type="file" id="albumCoverInput" accept="image/jpeg,image/png,image/webp" hidden>
+      <input type="file" id="albumBgInput" accept="image/jpeg,image/png,image/webp" hidden>
     </section>
 
     <!-- ========== 系统设置 ========== -->
@@ -1017,10 +1076,56 @@
       <label class="field-label" for="albumNewName">相册名称</label>
       <input type="text" class="input-text" id="albumNewName" maxlength="24" placeholder="例如：毕业旅行">
       <p class="field-hint">最多 24 个字，不能包含 \ / : * ? &lt; &gt; |</p>
+
+      <label class="field-label">封面（可选）</label>
+      <div class="album-cover-pick">
+        <div class="album-cover-preview" id="albumNewCoverPreview">
+          <span>未选择</span>
+        </div>
+        <div class="album-cover-actions">
+          <button class="btn-secondary btn-sm" id="albumNewCoverPick">选择图片</button>
+          <p class="field-hint">JPG / PNG / WebP，不超过当前上限；不选则使用系统默认封面</p>
+        </div>
+      </div>
     </div>
     <div class="modal-foot">
       <button class="btn-secondary" id="albumNewCancel">取消</button>
       <button class="btn-primary" id="albumNewOk">创建</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========== 相册设置（改名 / 封面 / 背景） ========== -->
+<div class="modal-overlay" id="albumManageModal" hidden>
+  <div class="modal">
+    <div class="modal-head"><h3>相册设置</h3></div>
+    <div class="modal-body">
+      <label class="field-label" for="albumManageName">相册名称</label>
+      <input type="text" class="input-text" id="albumManageName" maxlength="24" placeholder="相册名称">
+      <p class="field-hint">改名会同步该相册下全部照片的分类；新名称不能与已有相册重复</p>
+
+      <label class="field-label">封面</label>
+      <div class="album-asset-row">
+        <div class="album-asset-thumb" id="albumManageCover"><span>默认封面</span></div>
+        <div class="album-asset-acts">
+          <button class="btn-secondary btn-sm" id="albumManageCoverPick">上传 / 更换</button>
+          <button class="btn-secondary btn-sm" id="albumManageCoverClear">移除</button>
+        </div>
+      </div>
+
+      <label class="field-label">相册背景</label>
+      <div class="album-asset-row">
+        <div class="album-asset-thumb album-asset-thumb-wide" id="albumManageBg"><span>默认背景</span></div>
+        <div class="album-asset-acts">
+          <button class="btn-secondary btn-sm" id="albumManageBgPick">上传 / 更换</button>
+          <button class="btn-secondary btn-sm" id="albumManageBgClear">移除</button>
+        </div>
+      </div>
+      <p class="field-hint">背景只作用于该相册的详情页，已加蒙层保证文字清晰；不设置则沿用系统背景</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-secondary" id="albumManageCancel">关闭</button>
+      <button class="btn-primary" id="albumManageSave">保存名称</button>
     </div>
   </div>
 </div>

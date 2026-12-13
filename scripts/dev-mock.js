@@ -213,6 +213,20 @@ const DB = {
 const STORAGE = new Map();      // `${bucket}/${path}` → { buf, type, size }
 const BUCKET = 'photos';
 
+/* 故障注入（仅测试用）：POST /__fail?albumsPatch=1 打开，
+   用来验证「照片已改名、相册改名失败」时服务端是否真的回滚。 */
+const FAIL = { albumsPatch: false };
+
+/* 模拟已执行 v6 迁移：albums 表始终带 5 个新列（缺省 null） */
+const ALBUM_V6_COLS = ['cover_path', 'cover_type', 'background_path', 'background_type', 'updated_at'];
+function withAlbumCols(rows) {
+  return (rows || []).map((r) => {
+    const o = Object.assign({}, r);
+    ALBUM_V6_COLS.forEach((k) => { if (!(k in o)) o[k] = null; });
+    return o;
+  });
+}
+
 function parseFilters(search) {
   const out = [];
   for (const [k, v] of search.entries()) {
@@ -355,7 +369,8 @@ const server = http.createServer((req, res) => {
 
       if (req.method === 'GET') {
         const list = table in DB ? matchRows(rows, filters) : [];
-        return send(applyOrder(list, u.searchParams.get('order')));
+        const out = applyOrder(list, u.searchParams.get('order'));
+        return send(table === 'albums' ? withAlbumCols(out) : out);
       }
       if (req.method === 'POST') {
         if (!(table in DB)) return send([], 201);
@@ -381,13 +396,17 @@ const server = http.createServer((req, res) => {
           DB[table].push(row);
           return row;
         });
-        return send(added, 201);
+        return send(table === 'albums' ? withAlbumCols(added) : added, 201);
       }
       if (req.method === 'PATCH') {
         if (!(table in DB)) return send([], 200);
+        // 故障注入：只影响 albums 的更新，用于验证改名失败后的照片回滚
+        if (table === 'albums' && FAIL.albumsPatch) {
+          return send({ code: 'XX000', message: 'mock: injected albums patch failure' }, 500);
+        }
         const target = matchRows(DB[table], filters);
         target.forEach((row) => Object.assign(row, body || {}));
-        return send(target);
+        return send(table === 'albums' ? withAlbumCols(target) : target);
       }
       if (req.method === 'DELETE') {
         if (!(table in DB)) return send(null, 204);
@@ -421,6 +440,18 @@ const server = http.createServer((req, res) => {
     return sendRaw(res, 200, hit.buf, hit.type);
   }
   if (p.startsWith('/storage/v1/object/')) return handleStorage(req, res, p);
+
+  // 测试用故障注入开关（只影响本地替身，不涉及产品代码）
+  if (p === '/__fail') {
+    FAIL.albumsPatch = u.searchParams.get('albumsPatch') === '1';
+    return sendJSON(res, Object.assign({ ok: true }, FAIL));
+  }
+  if (p === '/__reset') {
+    DB.albums.length = 0;
+    DB.photos.length = 0;
+    STORAGE.clear();
+    return sendJSON(res, { ok: true });
+  }
 
   if (p === '/__mock.js') {
     res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });

@@ -4663,3 +4663,336 @@ body::before {
 .plan-actions { display: flex; gap: 8px; margin-top: 11px; }
 .plan-actions .btn-primary,
 .plan-actions .btn-secondary { padding: 7px 14px; font-size: 13px; }
+
+/* ============================================================
+   我的相册 v2（独立封面 / 独立背景 / 详情页）
+   ------------------------------------------------------------
+   说明：本节只新增 .album-* / #viewAlbum 范围内的规则，
+        不改动上方既有相册样式，也不触碰任务、番茄钟、AI 等模块。
+   ============================================================ */
+
+/* ---------- 相册卡片列表 ---------- */
+.album-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
+  gap: 14px;
+  margin-top: 4px;
+}
+
+.album-tile-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  overflow: hidden;
+  cursor: pointer;
+  text-align: left;
+  transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+}
+.album-tile-card:hover,
+.album-tile-card:focus-visible {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow);
+  border-color: var(--primary-light);
+  outline: none;
+}
+
+.album-tile-cover {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  background: var(--gradient-soft);
+  overflow: hidden;
+}
+.album-tile-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.album-tile-cover-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--gradient);
+  color: #fff;
+}
+.album-tile-cover-fallback b {
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 2px;
+  line-height: 1;
+}
+.album-tile-cover-fallback span {
+  font-size: 11px;
+  opacity: .86;
+  letter-spacing: 1px;
+}
+.album-tile-badge {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: rgba(20, 18, 36, .58);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  backdrop-filter: blur(4px);
+}
+
+.album-tile-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px 12px;
+}
+.album-tile-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.album-tile-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 卡片操作：桌面悬停出现，窄屏常显 */
+.album-tile-ops {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  padding: 8px;
+  opacity: 0;
+  transition: opacity .16s ease;
+  background: linear-gradient(180deg, rgba(20, 18, 36, .32), rgba(20, 18, 36, 0));
+}
+.album-tile-card:hover .album-tile-ops,
+.album-tile-card:focus-within .album-tile-ops { opacity: 1; }
+.album-tile-ops .album-tile-btn { background: rgba(255, 255, 255, .92); }
+
+/* 「全部照片」入口卡 */
+.album-tile-card.album-all .album-tile-cover-fallback { background: var(--gradient); }
+.album-tile-card.album-all .album-tile-cover-fallback .icon {
+  width: 30px;
+  height: 30px;
+  opacity: .92;
+}
+
+/* ---------- 详情页顶部条 ---------- */
+.album-detail-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.album-detail-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+.album-detail-title b {
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.album-detail-title span { font-size: 12px; color: var(--text-2); }
+.album-detail-acts { display: flex; gap: 8px; flex-shrink: 0; }
+
+/* ---------- 详情页背景 + 封面 ---------- */
+.album-detail-hero {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  min-height: 150px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--gradient-soft);
+  overflow: hidden;
+}
+.album-detail-bg {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-position: center center;
+  background-repeat: no-repeat;
+  transform: scale(1.02);
+  opacity: 0;
+  transition: opacity .28s ease;
+}
+.album-detail-bg.on { opacity: 1; }
+/* 蒙层：保证背景上的文字始终可读，照片卡片本身不受影响 */
+.album-detail-bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .72) 0%, rgba(247, 247, 252, .90) 100%);
+}
+[data-theme="dark"] .album-detail-bg::after {
+  background: linear-gradient(180deg, rgba(18, 16, 32, .74) 0%, rgba(13, 11, 22, .92) 100%);
+}
+.album-detail-hero-inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  padding: 18px 20px;
+}
+.album-detail-cover {
+  width: 88px;
+  height: 88px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, .55);
+  background: var(--gradient);
+  color: #fff;
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+.album-detail-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.album-detail-hero-text { min-width: 0; }
+.album-detail-hero-text h3 {
+  font-size: 19px;
+  font-weight: 800;
+  letter-spacing: .2px;
+  color: var(--text);
+  word-break: break-word;
+}
+.album-detail-hero-text p {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.6;
+}
+
+/* ---------- 相册设置弹窗里的素材位 ---------- */
+.album-cover-pick { display: flex; align-items: center; gap: 12px; }
+.album-cover-preview,
+.album-asset-thumb {
+  position: relative;
+  width: 104px;
+  height: 78px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed var(--border-2);
+  border-radius: 10px;
+  background: var(--card-2);
+  color: var(--text-3);
+  font-size: 11px;
+  overflow: hidden;
+}
+.album-cover-preview img,
+.album-asset-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.album-cover-actions { min-width: 0; }
+.album-asset-row { display: flex; align-items: center; gap: 12px; margin: 6px 0 14px; }
+.album-asset-thumb-wide { width: 168px; }
+.album-asset-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* ---------- 响应式 ---------- */
+@media (max-width: 900px) {
+  .album-tile-ops { opacity: 1; }
+  .album-cards { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+}
+
+@media (max-width: 480px) {
+  .album-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .album-tile-body { padding: 8px 9px 10px; }
+  .album-tile-name { font-size: 12.5px; }
+  .album-tile-sub { font-size: 10.5px; }
+  .album-tile-cover-fallback b { font-size: 20px; }
+  .album-detail-bar { gap: 8px; }
+  .album-detail-title { flex-basis: 100%; }
+  .album-detail-acts { width: 100%; }
+  .album-detail-acts .btn-primary,
+  .album-detail-acts .btn-secondary { flex: 1; justify-content: center; }
+  .album-detail-hero { min-height: 0; }
+  .album-detail-hero-inner { flex-direction: column; align-items: flex-start; gap: 10px; padding: 14px; }
+  .album-detail-cover { width: 64px; height: 64px; border-radius: 12px; font-size: 18px; }
+  .album-detail-hero-text h3 { font-size: 16px; }
+  .album-asset-row { flex-wrap: wrap; }
+  .album-asset-thumb { width: 82px; height: 62px; }
+  .album-asset-thumb-wide { width: 124px; }
+  .album-cover-pick { flex-wrap: wrap; }
+}
+
+/* ============================================================
+   相册详情 · 整页独立背景（v2 修正）
+   ------------------------------------------------------------
+   需求是「进入相册详情页即显示该册背景」，所以背景层从顶部条扩大到
+   整个详情面板：白卡片仍是纯白，只有卡片之间的留白透出相册背景。
+   未设置背景时该层不激活（opacity:0），沿用上一个区块的系统壁纸。
+   ============================================================ */
+#albumDetailView { position: relative; }
+#albumDetailView > *:not(.album-detail-bg) { position: relative; z-index: 1; }
+
+#albumDetailView .album-detail-bg {
+  position: absolute;
+  inset: -10px;
+  z-index: 0;
+  border-radius: var(--radius);
+  background-size: cover;
+  background-position: center center;
+  background-repeat: no-repeat;
+  transform: none;
+}
+#albumDetailView .album-detail-bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .52) 0%, rgba(247, 247, 252, .70) 55%, rgba(247, 247, 252, .82) 100%);
+}
+[data-theme="dark"] #albumDetailView .album-detail-bg::after {
+  background: linear-gradient(180deg, rgba(18, 16, 32, .62) 0%, rgba(13, 11, 22, .84) 60%, rgba(13, 11, 22, .9) 100%);
+}
+
+/* 顶部信息条改为半透明，让相册背景透出来，同时保证文字对比度 */
+.album-detail-hero {
+  background: rgba(255, 255, 255, .58);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+[data-theme="dark"] .album-detail-hero {
+  background: rgba(18, 16, 32, .52);
+  border-color: rgba(255, 255, 255, .10);
+}
+
+/* 相册内的白卡片在整页背景下仍然是不透明的，文字对比度不受影响 */
+#albumDetailView .album-card { background: var(--card); }
+
+@media (max-width: 480px) {
+  #albumDetailView .album-detail-bg { inset: -6px; }
+}
