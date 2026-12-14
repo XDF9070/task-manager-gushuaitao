@@ -3,6 +3,7 @@
  *   - 顶栏「退出登录」按钮
  *   - 接口返回 401 时自动跳回登录页
  *   - 加载首页每日文案脚本 hero-daily.js
+ *   - 加载页面背景脚本 wallpaper.js（相册照片设为整站背景）
  * 注意：这里没有任何密码，密码校验全部在后端完成
  * ============================================================ */
 (function () {
@@ -61,6 +62,11 @@
     var daily = document.createElement('script');
     daily.src = '/hero-daily.js';
     document.head.appendChild(daily);
+
+    // 页面背景：在相册里点一张照片就能换成整站背景
+    var wallpaper = document.createElement('script');
+    wallpaper.src = '/wallpaper.js';
+    document.head.appendChild(wallpaper);
   }
 
   if (document.readyState === 'loading') {
