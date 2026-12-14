@@ -333,8 +333,9 @@ function handleStorage(req, res, p) {
 
   if (req.method === 'GET' || req.method === 'HEAD') {
     // 私有桶行为：没有签名 token 就不给读（真 Supabase 返回 400/403）
+    // service_role 直连（带 Authorization 头、走 download()）在真实环境可绕过 RLS，这里同样放行
     const token = new URL(req.url, 'http://localhost').searchParams.get('token');
-    if (!token) return sendRaw(res, 400, Buffer.from('invalid signature'), 'text/plain');
+    if (!token && !req.headers.authorization) return sendRaw(res, 400, Buffer.from('invalid signature'), 'text/plain');
     const hit = STORAGE.get(`${bucket}/${objectPath}`);
     if (!hit) return sendRaw(res, 404, Buffer.from('not found'), 'text/plain');
     return sendRaw(res, 200, hit.buf, hit.type);

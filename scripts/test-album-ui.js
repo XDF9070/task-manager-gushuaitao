@@ -213,6 +213,37 @@ const A2 = 'UI相册乙';
   }))()`);
   push('详情内上传 2 张照片成功', up1.tiles === 2, `tiles=${up1.tiles}`);
   push('照片使用 signed URL 可加载', up1.imgs === 2, `imgs=${up1.imgs}`);
+
+  // ---------- 4b. 缩略图 / 信息条位置 / 骨架屏 ----------
+  const thumbState = await ev(`(async () => {
+    const tiles = Array.from(document.querySelectorAll('#albumGrid .album-tile'));
+    const img = tiles[0] && tiles[0].querySelector('img');
+    const src = img ? img.getAttribute('src') : '';
+    let r = null;
+    if (src) {
+      const resp = await fetch(src, { credentials: 'same-origin' });
+      r = { status: resp.status, type: (resp.headers.get('content-type') || ''), len: Number(resp.headers.get('content-length') || 0), thumb: resp.headers.get('x-thumb') };
+    }
+    const ir = img ? img.getBoundingClientRect() : null;
+    const mr = tiles[0] ? tiles[0].querySelector('.album-tile-meta').getBoundingClientRect() : null;
+    return {
+      src, resp: r,
+      allThumb: tiles.every(t => { const i = t.querySelector('img'); return i && /^\\/api\\/photos\\/[^/]+\\/thumb$/.test(i.getAttribute('src') || ''); }),
+      loaded: tiles.filter(t => t.classList.contains('is-loaded')).length,
+      metaBelow: !!(ir && mr && mr.top >= ir.bottom - 1),
+      metaHasName: !!((tiles[0] || {}).querySelector && tiles[0].querySelector('.album-tile-meta b')),
+      titleOk: tiles[0] ? !!tiles[0].getAttribute('title') : false
+    };
+  })()`);
+  push('网格图片走缩略图接口', thumbState.allThumb === true, thumbState.src.slice(0, 60));
+  push('缩略图返回 200 且为 webp', !!thumbState.resp && thumbState.resp.status === 200 && /image\/webp/.test(thumbState.resp.type),
+    JSON.stringify(thumbState.resp));
+  push('缩略图体积远小于原图（< 60KB）', !!thumbState.resp && thumbState.resp.len > 0 && thumbState.resp.len < 61440,
+    `len=${thumbState.resp && thumbState.resp.len}`);
+  push('图片加载完成后撤掉骨架屏', thumbState.loaded === 2, `is-loaded=${thumbState.loaded}`);
+  push('信息条在图片下方，不再压住画面', thumbState.metaBelow === true, `metaBelow=${thumbState.metaBelow}`);
+  push('文件名不再作为浮层标题（改到 title 属性）', thumbState.metaHasName === false && thumbState.titleOk === true,
+    `metaHasName=${thumbState.metaHasName} title=${thumbState.titleOk}`);
   await shot(`v2-${WIDTH}-03-详情-有照片.png`);
 
   // ---------- 5. 刷新后回到列表（视图持久化不乱跳） ----------
@@ -257,7 +288,7 @@ const A2 = 'UI相册乙';
       document.querySelector('#albumEditSave').click();
     })()`);
     await sleep(1800);
-    const names = await ev(`Array.from(document.querySelectorAll('#albumGrid .album-tile .album-tile-meta b')).map(e=>e.textContent).join('|')`);
+    const names = await ev(`Array.from(document.querySelectorAll('#albumGrid .album-tile')).map(e=>e.getAttribute('title')||'').join('|')`);
     push('照片改名/备注保存成功', /重命名测试/.test(names), `names=${names.slice(0, 60)}`);
   } else {
     push('照片改名/备注保存成功', false, '编辑弹窗未打开');

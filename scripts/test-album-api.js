@@ -344,6 +344,53 @@ function signedToAbsolute(u) {
   ok('删册后照片本身未被删除（转未分类）',
     (allPh.body.data || []).some((p) => p.name === '回滚用.png' && p.albumName === '未分类'), `total=${(allPh.body.data || []).length}`);
 
+  // ---------- 缩略图（性能） ----------
+  const sharp = require('sharp');
+  // 用随机噪点造一张真实体积的竖拍图（纯色图压缩率太高，测不出缩略图收益）
+  const noisy = Buffer.alloc(1200 * 1600 * 3);
+  for (let i = 0; i < noisy.length; i++) noisy[i] = (i * 1103515245 + 12345) & 0xff;
+  const bigJpeg = await sharp(noisy, { raw: { width: 1200, height: 1600, channels: 3 } })
+    .jpeg({ quality: 90 }).toBuffer();
+
+  const upThumb = await req(`/api/photos?name=${encodeURIComponent('缩略图样本.jpg')}&album=${encodeURIComponent('性能册')}`, {
+    method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: bigJpeg
+  });
+  ok('上传大图成功', upThumb.status === 201 && !!upThumb.body.data.id, `status=${upThumb.status}`);
+  const thumbPhotoId = upThumb.body.data.id;
+
+  const bin = async (path, withCookie = true) => {
+    const r = await fetch(BASE + path, { headers: withCookie && cookie ? { Cookie: cookie } : {} });
+    return {
+      status: r.status,
+      type: r.headers.get('content-type') || '',
+      thumb: r.headers.get('x-thumb'),
+      buf: Buffer.from(await r.arrayBuffer())
+    };
+  };
+
+  const t1 = await bin(`/api/photos/${thumbPhotoId}/thumb`);
+  ok('缩略图接口返回 200 且是 webp', t1.status === 200 && /image\/webp/.test(t1.type), `status=${t1.status} type=${t1.type}`);
+  ok('上传时已预热缩略图（X-Thumb: hit）', t1.thumb === 'hit', `x-thumb=${t1.thumb}`);
+
+  const tMeta = await sharp(t1.buf).metadata();
+  ok('缩略图边长不超过 480', Math.max(tMeta.width || 0, tMeta.height || 0) <= 480, `${tMeta.width}x${tMeta.height}`);
+  ok('缩略图体积远小于原图（< 1/3）', t1.buf.length * 3 < bigJpeg.length,
+    `thumb=${t1.buf.length}B 原图=${bigJpeg.length}B`);
+
+  const t2 = await bin(`/api/photos/${thumbPhotoId}/thumb`);
+  ok('重复请求命中缓存且内容一致', t2.status === 200 && t2.buf.length === t1.buf.length, `size=${t2.buf.length}`);
+
+  const tBad = await bin('/api/photos/not-a-uuid/thumb');
+  ok('非法 id 返回 404 而非 5xx', tBad.status === 404, `status=${tBad.status}`);
+  const tNone = await bin('/api/photos/00000000-0000-4000-8000-000000000000/thumb');
+  ok('不存在的照片返回 404', tNone.status === 404, `status=${tNone.status}`);
+  const tAnon = await bin(`/api/photos/${thumbPhotoId}/thumb`, false);
+  ok('未登录读缩略图返回 401', tAnon.status === 401, `status=${tAnon.status}`);
+
+  await req(`/api/photos/${thumbPhotoId}`, { method: 'DELETE' });
+  const tGone = await bin(`/api/photos/${thumbPhotoId}/thumb`);
+  ok('删除照片后缩略图不可再取（404）', tGone.status === 404, `status=${tGone.status}`);
+
   // 清理占位册
   const alEnd = await req('/api/albums');
   const phId = ((alEnd.body.data || []).find((a) => a.name === '占位册') || {}).id;

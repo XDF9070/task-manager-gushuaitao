@@ -49,6 +49,11 @@ const ALBUM_BUCKET = (process.env.ALBUM_BUCKET || 'photos').trim();
 const ALBUM_MAX_MB = Math.max(1, Math.min(20, Number(process.env.ALBUM_MAX_MB) || 8));
 const ALBUM_MAX_BYTES = ALBUM_MAX_MB * 1024 * 1024;
 const ALBUM_SIGN_TTL = Math.min(3600, Math.max(60, Number(process.env.ALBUM_SIGN_TTL) || 3600));
+// 缩略图：网格里只需要 480px，原图动辄 2000px（单张 150KB~2MB）。
+// 本项目未开通 Supabase 图片变换（render/image 返回 FeatureNotEnabled），
+// 所以改为服务端用 sharp 生成 WebP，缓存进同一个私有桶的 thumb/ 前缀。
+const ALBUM_THUMB_PX = 480;
+const ALBUM_THUMB_QUALITY = 72;
 
 // ------------------------------------------------------------
 // AI 配置（可选，不配也能用其它功能）
@@ -870,6 +875,71 @@ function storageIsMissingBucket(err) {
   return /bucket/i.test(String(err && (err.message || err)) || '');
 }
 
+// ------------------------------------------------------------
+// 缩略图（性能）：原图直出会让相册首屏拉 3MB+，手机端尤其慢。
+//   · sharp 延迟加载：只有真正要生成缩略图时才 require，冷启动不受影响
+//   · 缩略图存 thumb/<原路径>.webp，生成一次后永久复用
+//   · 任何一步失败都只是「退回原图」，不影响功能可用性
+// ------------------------------------------------------------
+let sharpLib = null;
+function getSharp() {
+  if (!sharpLib) sharpLib = require('sharp');
+  return sharpLib;
+}
+
+function thumbPathOf(p) {
+  const clean = String(p || '').replace(/^\/+/, '');
+  if (!clean) return '';
+  const slash = clean.lastIndexOf('/');
+  const dot = clean.lastIndexOf('.');
+  const base = dot > slash ? clean.slice(0, dot) : clean;
+  return 'thumb/' + base + '.webp';
+}
+
+async function downloadObject(p) {
+  try {
+    const { data, error } = await supabase.storage.from(ALBUM_BUCKET).download(p);
+    if (error || !data) return null;
+    return Buffer.from(await data.arrayBuffer());
+  } catch (_) {
+    return null;
+  }
+}
+
+async function makeThumbBuffer(srcBuf) {
+  return getSharp()(srcBuf)
+    .rotate() // 尊重 EXIF 方向，否则手机竖拍会躺倒
+    .resize(ALBUM_THUMB_PX, ALBUM_THUMB_PX, { fit: 'cover', position: 'attention' })
+    .webp({ quality: ALBUM_THUMB_QUALITY })
+    .toBuffer();
+}
+
+async function storeThumbBuffer(thumbPath, buf) {
+  try {
+    const { error } = await supabase.storage.from(ALBUM_BUCKET).upload(thumbPath, buf, {
+      contentType: 'image/webp',
+      upsert: true,
+      cacheControl: '604800'
+    });
+    return !error;
+  } catch (_) {
+    return false;
+  }
+}
+
+/* 上传时就顺手生成缩略图，让新照片第一眼就是快的 */
+async function warmThumb(photoPath, srcBuf) {
+  const tPath = thumbPathOf(photoPath);
+  if (!tPath) return false;
+  try {
+    const buf = await makeThumbBuffer(srcBuf);
+    return await storeThumbBuffer(tPath, buf);
+  } catch (err) {
+    logAlbumErr('photos.thumb.warm', err);
+    return false;
+  }
+}
+
 async function signPhotoPaths(paths) {
   const map = new Map();
   const list = Array.from(new Set((paths || []).filter(Boolean)));
@@ -1307,8 +1377,47 @@ app.post('/api/photos', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES +
     return failDb(res, '照片信息保存失败，请重试');
   }
 
+  // 顺手生成缩略图：新照片第一屏就是快的；失败不影响上传结果
+  await warmThumb(objectPath, buf);
+
   const urlMap = await signPhotoPaths([objectPath]);
   res.status(201).json({ success: true, data: shapePhoto(data[0], urlMap), expiresIn: ALBUM_SIGN_TTL });
+}));
+
+// 缩略图：命中缓存直出，未命中则生成并写回 thumb/ 缓存（只读接口，不改业务数据）
+app.get('/api/photos/:id/thumb', wrap(async (req, res) => {
+  const caps = await detectCapabilities();
+  if (!caps.tables.photos) {
+    return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库尚未执行相册迁移');
+  }
+  if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '照片不存在');
+
+  const { data, error } = await supabase.from('photos').select('photo_path').eq('id', req.params.id).limit(1);
+  if (error) { logAlbumErr('photos.thumb.meta', error); return failDb(res, '缩略图读取失败，请重试'); }
+  const photoPath = data && data[0] && data[0].photo_path;
+  if (!photoPath) return fail(res, 404, 'NOT_FOUND', '照片不存在');
+
+  const tPath = thumbPathOf(photoPath);
+  let buf = await downloadObject(tPath);
+  let hit = !!buf;
+
+  if (!buf) {
+    const src = await downloadObject(photoPath);
+    if (!src) return fail(res, 404, 'NOT_FOUND', '照片文件已不存在');
+    try {
+      buf = await makeThumbBuffer(src);
+    } catch (err) {
+      logAlbumErr('photos.thumb.make', err);
+      return fail(res, 500, 'THUMB_FAILED', '缩略图生成失败');
+    }
+    // 缓存写失败不影响本次返回，下次自动重试
+    storeThumbBuffer(tPath, buf).catch(() => {});
+  }
+
+  res.set('Content-Type', 'image/webp');
+  res.set('Cache-Control', 'private, max-age=86400');
+  res.set('X-Thumb', hit ? 'hit' : 'miss');
+  res.send(buf);
 }));
 
 app.post('/api/photos/sign', wrap(async (req, res) => {

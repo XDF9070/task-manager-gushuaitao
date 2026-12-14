@@ -755,32 +755,36 @@
 
     grid.innerHTML = a.photos.map((p) => {
       const meta = [p.albumName, relTime(p.createdAt)].filter(Boolean).join(' · ');
+      const thumb = `/api/photos/${encodeURIComponent(p.id)}/thumb`;
       const media = p.url
-        ? `<img src="${esc(p.url)}" alt="${esc(p.name)}" loading="lazy" data-photo-src="${esc(p.id)}">`
-        : `<div class="album-tile-fallback">预览地址不可用<br>点开可重试</div>`;
+        ? `<img src="${thumb}" data-full="${esc(p.url)}" data-photo-src="${esc(p.id)}" alt="${esc(p.name)}" loading="lazy" decoding="async">`
+        : '<div class="album-tile-fallback">预览地址不可用<br>点开可重试</div>';
       return `
-        <article class="album-tile" data-photo-id="${esc(p.id)}" tabindex="0">
-          ${media}
-          <div class="album-tile-acts">
-            <button class="album-tile-btn" data-photo-act="edit" aria-label="编辑">${icon('edit')}</button>
-            <button class="album-tile-btn danger" data-photo-act="del" aria-label="删除">${icon('trash')}</button>
+        <article class="album-tile" data-photo-id="${esc(p.id)}" tabindex="0" title="${esc(p.name)}">
+          <div class="album-tile-photo">
+            ${media}
+            <div class="album-tile-acts">
+              <button class="album-tile-btn" data-photo-act="edit" aria-label="编辑">${icon('edit')}</button>
+              <button class="album-tile-btn danger" data-photo-act="del" aria-label="删除">${icon('trash')}</button>
+            </div>
           </div>
-          <div class="album-tile-meta">
-            <b>${esc(p.name)}</b>
-            <span>${esc(meta)}</span>
-          </div>
+          <div class="album-tile-meta"><span>${esc(meta)}</span></div>
         </article>`;
     }).join('');
 
-    // 图片加载失败（多半是签名过期）→ 换一次地址
+    // 缩略图先上屏，撤掉骨架屏；缩略图失败退回原图，原图也失败才重新签名
     $$('img[data-photo-src]', grid).forEach((img) => {
+      const tile = img.closest('.album-tile');
+      const mark = () => { if (tile) tile.classList.add('is-loaded'); };
+      if (img.complete && img.naturalWidth > 0) mark();
+      img.addEventListener('load', mark, { once: true });
       img.addEventListener('error', () => {
-        const ids = Array.from(new Set($$('img[data-photo-src]', grid)
-          .filter((x) => !x.dataset.retried)
-          .map((x) => x.dataset.photoSrc)));
-        if (!ids.length) return;
-        $$('img[data-photo-src]', grid).forEach((x) => { x.dataset.retried = '1'; });
-        resignAlbumPhotos(ids);
+        const full = img.getAttribute('data-full');
+        if (full && img.getAttribute('src') !== full) {
+          img.setAttribute('src', full);
+          return;
+        }
+        resignAlbumPhotos([img.dataset.photoSrc]);
       }, { once: true });
     });
   }
@@ -803,9 +807,17 @@
 
     box.innerHTML = recent.map((p) => `
       <div class="album-recent-item" data-photo-id="${esc(p.id)}">
-        ${p.url ? `<img src="${esc(p.url)}" alt="${esc(p.name)}" loading="lazy">` : '<span style="display:block;height:96px;border:1px dashed var(--border-2);border-radius:10px"></span>'}
+        ${p.url ? `<img src="/api/photos/${encodeURIComponent(p.id)}/thumb" data-full="${esc(p.url)}" alt="${esc(p.name)}" loading="lazy" decoding="async">` : '<span style="display:block;height:96px;border:1px dashed var(--border-2);border-radius:10px"></span>'}
         <span>${esc(p.name)}</span>
       </div>`).join('');
+
+    // 缩略图不可用时退回原图
+    $$('img[data-full]', box).forEach((img) => {
+      img.addEventListener('error', () => {
+        const full = img.getAttribute('data-full');
+        if (full && img.getAttribute('src') !== full) img.setAttribute('src', full);
+      }, { once: true });
+    });
   }
 
   function albumById(id) {
@@ -819,8 +831,15 @@
     state.album.viewerId = p.id;
     const img = $('#albumViewerImg');
     if (img) {
-      img.src = p.url || '';
+      // 先放缩略图顶住（避免黑块），原图下载完再替换
+      const thumb = `/api/photos/${encodeURIComponent(p.id)}/thumb`;
+      img.src = thumb;
       img.alt = p.name || '照片';
+      if (p.url) {
+        const pre = new Image();
+        pre.onload = () => { if (state.album.viewerId === p.id) img.src = p.url; };
+        pre.src = p.url;
+      }
     }
     const nameEl = $('#albumViewerName');
     if (nameEl) nameEl.textContent = p.name;
