@@ -324,8 +324,18 @@
         pointer-events: none;
       }
       .wp-acts { display: flex; gap: 8px; flex-wrap: wrap; }
-      /* 用户自己的照片不按「动漫人脸」的位置偏移，居中铺满更自然 */
-      html[data-bg="album"] body::before { background-position: center center, center center; }
+      /* 用户自己的照片：居中铺满，遮罩比默认壁纸更淡一些，图才能看清 */
+      html[data-bg="album"] body::before {
+        background-position: center center, center center;
+        background-image:
+          linear-gradient(180deg, rgba(255, 255, 255, .14) 0%, rgba(247, 247, 252, .28) 55%, rgba(247, 247, 252, .34) 100%),
+          var(--app-bg);
+      }
+      html[data-bg="album"][data-theme="dark"] body::before {
+        background-image:
+          linear-gradient(180deg, rgba(18, 16, 32, .55) 0%, rgba(13, 11, 22, .70) 58%, rgba(13, 11, 22, .76) 100%),
+          var(--app-bg);
+      }
     `;
     document.head.appendChild(style);
   }
