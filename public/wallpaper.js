@@ -2,22 +2,29 @@
  * 页面背景 · 从「我的相册」里挑一张照片当整站背景
  * ------------------------------------------------------------
  * 独立文件，不改动 app.js / index.html / styles.css：
- *   · 相册瓦片 hover 时多一个「设为背景」按钮
+ *   · 相册瓦片 hover 多一个「设为背景」按钮
  *   · 照片查看器底部多一个「设为背景 / 取消背景」按钮
  *   · 相册页顶部 + 个性化设置里各有一个「恢复默认背景」入口
  *
- * 存储：只在本机 localStorage 保存照片 id（照片在私有 bucket，
- *       地址默认 1 小时过期，这里每 45 分钟自动续签一次）
+ * 存储分两层：
+ *   1. localStorage —— 立刻生效，不等网络
+ *   2. Supabase user_settings 表（/api/user-settings）—— 换设备同步
+ *      表没建时接口返回 NO_SETTINGS_MIGRATION，自动退回纯本地模式
+ *
+ * 照片在私有 bucket，地址默认 1 小时过期：这里每 45 分钟续签一次，
+ * 切回标签页时也会补一次，避免背景突然变白。
  * ============================================================ */
 (() => {
   'use strict';
 
   const LS_KEY = 'tm_app_bg';
+  const API_SETTINGS = '/api/user-settings';
   const REFRESH_MS = 45 * 60 * 1000;
 
   let timer = null;
   let lastViewedId = null;
   let lastViewedName = '';
+  let cloudState = 'unknown';   // unknown | ok | no-migration | error
 
   /* ---------- 本地存取 ---------- */
   function read() {
@@ -28,6 +35,7 @@
       return obj && obj.id ? obj : null;
     } catch (_) { return null; }
   }
+
   function write(obj) {
     try {
       if (obj) localStorage.setItem(LS_KEY, JSON.stringify(obj));
@@ -78,6 +86,68 @@
       .catch(() => null);
   }
 
+  /* ---------- 云端同步 ---------- */
+  function cloudFetch(method, body) {
+    const opt = { method, credentials: 'same-origin' };
+    if (body !== undefined) {
+      opt.headers = { 'Content-Type': 'application/json' };
+      opt.body = JSON.stringify(body);
+    }
+    const url = method === 'DELETE' ? API_SETTINGS + '/background' : API_SETTINGS;
+    return fetch(url, opt)
+      .then((r) => r.json().catch(() => ({})).then((json) => ({ ok: r.ok, json: json || {} })))
+      .catch(() => ({ ok: false, json: {} }));
+  }
+
+  function pushBackground(id) {
+    return cloudFetch('PUT', { background: { photoId: String(id) } }).then(({ ok, json }) => {
+      if (ok && json.success) { cloudState = 'ok'; return true; }
+      if (json && json.code === 'NO_SETTINGS_MIGRATION') { cloudState = 'no-migration'; return false; }
+      cloudState = 'error';
+      toast('云端同步失败，已在本机生效', 'warn');
+      return false;
+    });
+  }
+
+  function clearCloudBackground() {
+    return cloudFetch('DELETE').then(({ ok }) => {
+      if (ok) cloudState = 'ok';
+      return ok;
+    });
+  }
+
+  /* 进页面时对齐一次：云端有就以云端为准，云端空而本机有就把本机推上去 */
+  function syncFromServer() {
+    return cloudFetch('GET').then(({ ok, json }) => {
+      if (!ok || !json || json.success === false) {
+        if (json && json.code === 'NO_SETTINGS_MIGRATION') cloudState = 'no-migration';
+        return;
+      }
+      const bg = json.data && json.data.background;
+      const cur = read();
+
+      if (bg && bg.photoId) {
+        const same = cur && String(cur.id) === String(bg.photoId);
+        if (!same) {
+          if (bg.url) applyBg(bg.url);
+          write({ id: String(bg.photoId), name: bg.name || '相册照片', lastUrl: bg.url || '' });
+          schedule();
+          syncUI();
+          updateViewerBtn();
+          if (!bg.url) refreshNow();
+        } else if (bg.url && cur.lastUrl !== bg.url) {
+          applyBg(bg.url);
+          write({ id: cur.id, name: bg.name || cur.name, lastUrl: bg.url });
+        }
+        cloudState = 'ok';
+      } else if (cur) {
+        pushBackground(cur.id);   // 首次启用：把本机这份推上云端
+      } else {
+        cloudState = 'ok';
+      }
+    });
+  }
+
   /* ---------- 设置 / 取消 ---------- */
   function setBackground(id, name, url) {
     if (!id) { toast('没找到这张照片的编号，请刷新页面后重试', 'warn'); return; }
@@ -89,6 +159,7 @@
       syncUI();
       updateViewerBtn();
       toast(`已把「${name || '照片'}」设为页面背景`);
+      pushBackground(id);
     };
     if (url) use(url);
     else sign(id).then(use);
@@ -105,6 +176,7 @@
     syncUI();
     updateViewerBtn();
     if (!silent) toast('已恢复默认背景');
+    clearCloudBackground();
   }
 
   /* ---------- 地址续期 ---------- */
@@ -120,6 +192,7 @@
       }
     });
   }
+
   function schedule() {
     if (timer) clearInterval(timer);
     timer = setInterval(refreshNow, REFRESH_MS);
@@ -128,8 +201,7 @@
   function restore() {
     const cur = read();
     if (!cur || !cur.id) { syncUI(); updateViewerBtn(); return; }
-    // 先用上次缓存地址立刻铺上，避免白闪；随后再换一个新鲜的
-    if (cur.lastUrl) applyBg(cur.lastUrl);
+    if (cur.lastUrl) applyBg(cur.lastUrl);   // 先用缓存地址立刻铺上，避免白闪
     schedule();
     refreshNow();
     syncUI();
@@ -350,7 +422,8 @@
     document.addEventListener('click', onCaptureClick, true);
     document.addEventListener('keydown', onCaptureKey, true);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshNow(); });
-    restore();
+    restore();          // 本地先上，保证首屏就有背景
+    syncFromServer();   // 再和云端对一次
   }
 
   if (document.readyState === 'loading') {
