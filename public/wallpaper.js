@@ -1,0 +1,351 @@
+/* ============================================================
+ * 页面背景 · 从「我的相册」里挑一张照片当整站背景
+ * ------------------------------------------------------------
+ * 独立文件，不改动 app.js / index.html / styles.css：
+ *   · 相册瓦片 hover 时多一个「设为背景」按钮
+ *   · 照片查看器底部多一个「设为背景 / 取消背景」按钮
+ *   · 相册页顶部 + 个性化设置里各有一个「恢复默认背景」入口
+ *
+ * 存储：只在本机 localStorage 保存照片 id（照片在私有 bucket，
+ *       地址默认 1 小时过期，这里每 45 分钟自动续签一次）
+ * ============================================================ */
+(() => {
+  'use strict';
+
+  const LS_KEY = 'tm_app_bg';
+  const REFRESH_MS = 45 * 60 * 1000;
+
+  let timer = null;
+  let lastViewedId = null;
+  let lastViewedName = '';
+
+  /* ---------- 本地存取 ---------- */
+  function read() {
+    try {
+      const raw = localStorage.getItem(LS_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      return obj && obj.id ? obj : null;
+    } catch (_) { return null; }
+  }
+  function write(obj) {
+    try {
+      if (obj) localStorage.setItem(LS_KEY, JSON.stringify(obj));
+      else localStorage.removeItem(LS_KEY);
+    } catch (_) { /* 隐私模式下写不进去也不影响本次使用 */ }
+  }
+
+  /* ---------- 应用 / 撤销背景 ---------- */
+  function applyBg(url) {
+    const root = document.documentElement;
+    if (url) {
+      root.style.setProperty('--app-bg', `url("${url}")`);
+      root.setAttribute('data-bg', 'album');
+    } else {
+      root.style.removeProperty('--app-bg');
+      root.removeAttribute('data-bg');
+    }
+  }
+
+  /* ---------- 轻提示（复用站点已有 toast 样式） ---------- */
+  function toast(msg, type) {
+    const wrap = document.getElementById('toastWrap');
+    if (!wrap) return;
+    const el = document.createElement('div');
+    el.className = 'toast ' + (type || 'ok');
+    el.innerHTML = '<svg class="icon"><use href="#i-check"/></svg><span></span>';
+    el.querySelector('span').textContent = msg;
+    wrap.appendChild(el);
+    setTimeout(() => {
+      el.classList.add('out');
+      setTimeout(() => el.remove(), 220);
+    }, 2600);
+  }
+
+  /* ---------- 后端签一次短时地址 ---------- */
+  function sign(id) {
+    return fetch('/api/photos/sign', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ ids: [id] })
+    })
+      .then((r) => r.json().catch(() => ({})))
+      .then((json) => {
+        const first = (json && json.data && json.data[0]) || null;
+        return first && first.url ? first.url : null;
+      })
+      .catch(() => null);
+  }
+
+  /* ---------- 设置 / 取消 ---------- */
+  function setBackground(id, name, url) {
+    if (!id) { toast('没找到这张照片的编号，请刷新页面后重试', 'warn'); return; }
+    const use = (u) => {
+      if (!u) { toast('这张照片的地址暂时拿不到，请稍后重试', 'err'); return; }
+      applyBg(u);
+      write({ id: String(id), name: name || '相册照片', lastUrl: u });
+      schedule();
+      syncUI();
+      updateViewerBtn();
+      toast(`已把「${name || '照片'}」设为页面背景`);
+    };
+    if (url) use(url);
+    else sign(id).then(use);
+  }
+
+  function clearBackground(silent) {
+    if (!read()) {
+      if (!silent) toast('当前就是默认背景', 'warn');
+      return;
+    }
+    write(null);
+    applyBg(null);
+    if (timer) { clearInterval(timer); timer = null; }
+    syncUI();
+    updateViewerBtn();
+    if (!silent) toast('已恢复默认背景');
+  }
+
+  /* ---------- 地址续期 ---------- */
+  function refreshNow() {
+    const cur = read();
+    if (!cur || !cur.id) return;
+    sign(cur.id).then((u) => {
+      if (!u) return;
+      applyBg(u);
+      const now = read();
+      if (now && String(now.id) === String(cur.id) && now.lastUrl !== u) {
+        write({ id: now.id, name: now.name, lastUrl: u });
+      }
+    });
+  }
+  function schedule() {
+    if (timer) clearInterval(timer);
+    timer = setInterval(refreshNow, REFRESH_MS);
+  }
+
+  function restore() {
+    const cur = read();
+    if (!cur || !cur.id) { syncUI(); updateViewerBtn(); return; }
+    // 先用上次缓存地址立刻铺上，避免白闪；随后再换一个新鲜的
+    if (cur.lastUrl) applyBg(cur.lastUrl);
+    schedule();
+    refreshNow();
+    syncUI();
+    updateViewerBtn();
+  }
+
+  /* ---------- 界面同步 ---------- */
+  function syncUI() {
+    const cur = read();
+    const curId = cur ? String(cur.id) : '';
+
+    document.querySelectorAll('.album-tile').forEach((tile) => {
+      const on = curId && tile.getAttribute('data-photo-id') === curId;
+      tile.toggleAttribute('data-bg-active', !!on);
+      const badge = tile.querySelector('.wp-badge');
+      if (on && !badge) {
+        const b = document.createElement('span');
+        b.className = 'wp-badge';
+        b.textContent = '页面背景';
+        tile.appendChild(b);
+      } else if (!on && badge) {
+        badge.remove();
+      }
+    });
+
+    const st = document.getElementById('wpStatus');
+    if (st) st.textContent = cur ? `当前：${cur.name || '相册照片'}` : '当前：默认壁纸';
+  }
+
+  function viewerId() {
+    if (lastViewedId) return lastViewedId;
+    const img = document.getElementById('albumViewerImg');
+    const src = img && img.getAttribute('src');
+    if (!src) return null;
+    for (const el of document.querySelectorAll('[data-photo-id] img')) {
+      if (el.src === src) return el.closest('[data-photo-id]').getAttribute('data-photo-id');
+    }
+    return null;
+  }
+
+  function updateViewerBtn() {
+    const btn = document.getElementById('wpViewerBtn');
+    if (!btn) return;
+    const cur = read();
+    const id = viewerId();
+    const isCur = !!(cur && id && String(cur.id) === String(id));
+    const label = btn.querySelector('span');
+    if (label) label.textContent = isCur ? '取消背景' : '设为背景';
+    btn.title = isCur ? '这张照片正在作为页面背景' : '把这张照片设为整站背景';
+  }
+
+  /* ---------- 往页面里补按钮 ---------- */
+  function patchTile(tile) {
+    const acts = tile.querySelector('.album-tile-acts');
+    if (!acts || acts.querySelector('[data-photo-act="bg"]')) return;
+    const btn = document.createElement('button');
+    btn.className = 'album-tile-btn';
+    btn.type = 'button';
+    btn.setAttribute('data-photo-act', 'bg');
+    btn.setAttribute('aria-label', '设为背景');
+    btn.title = '设为背景';
+    btn.innerHTML = '<svg class="icon"><use href="#i-photo"/></svg>';
+    acts.insertBefore(btn, acts.firstChild);
+  }
+
+  function injectHero() {
+    const acts = document.querySelector('.album-hero-acts');
+    if (!acts || document.getElementById('wpHeroBtn')) return;
+    const btn = document.createElement('button');
+    btn.id = 'wpHeroBtn';
+    btn.type = 'button';
+    btn.className = 'btn-secondary';
+    btn.title = '恢复默认页面背景';
+    btn.innerHTML = '<svg class="icon"><use href="#i-reset"/></svg><span>默认背景</span>';
+    btn.addEventListener('click', () => clearBackground());
+    acts.insertBefore(btn, acts.firstChild);
+  }
+
+  function injectViewer() {
+    const acts = document.querySelector('.album-viewer-acts');
+    if (!acts || document.getElementById('wpViewerBtn')) return;
+    const btn = document.createElement('button');
+    btn.id = 'wpViewerBtn';
+    btn.type = 'button';
+    btn.className = 'btn-secondary btn-sm';
+    btn.innerHTML = '<svg class="icon"><use href="#i-photo"/></svg><span>设为背景</span>';
+    btn.addEventListener('click', () => {
+      const id = viewerId();
+      const cur = read();
+      if (cur && id && String(cur.id) === String(id)) { clearBackground(); return; }
+      const img = document.getElementById('albumViewerImg');
+      const nameEl = document.getElementById('albumViewerName');
+      setBackground(
+        id,
+        lastViewedName || (nameEl && nameEl.textContent) || '相册照片',
+        img && img.getAttribute('src')
+      );
+    });
+    acts.insertBefore(btn, acts.firstChild);
+  }
+
+  function injectSettings() {
+    const head = document.querySelector('#viewSettings .card .card-head');
+    if (!head || document.getElementById('wpRow')) return;
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    row.id = 'wpRow';
+    row.innerHTML =
+      '<div class="setting-info"><b>页面背景</b><p id="wpStatus">当前：默认壁纸</p></div>' +
+      '<div class="wp-acts">' +
+        '<button class="btn-secondary btn-sm" type="button" id="wpPick"><svg class="icon"><use href="#i-photo"/></svg><span>从相册选</span></button>' +
+        '<button class="btn-secondary btn-sm" type="button" id="wpReset"><svg class="icon"><use href="#i-reset"/></svg><span>默认</span></button>' +
+      '</div>';
+    head.parentElement.appendChild(row);
+    row.querySelector('#wpPick').addEventListener('click', () => {
+      const nav = document.querySelector('.nav-item[data-nav="album"]');
+      if (nav) nav.click();
+    });
+    row.querySelector('#wpReset').addEventListener('click', () => clearBackground());
+  }
+
+  /* ---------- 观察相册渲染 ---------- */
+  function observe() {
+    const grid = document.getElementById('albumGrid');
+    if (!grid) return;
+    const run = () => {
+      grid.querySelectorAll('.album-tile').forEach(patchTile);
+      syncUI();
+    };
+    new MutationObserver(run).observe(grid, { childList: true, subtree: true });
+    run();
+
+    const recent = document.getElementById('albumRecent');
+    if (recent) new MutationObserver(syncUI).observe(recent, { childList: true, subtree: true });
+
+    const viewer = document.getElementById('albumViewer');
+    if (viewer) new MutationObserver(updateViewerBtn).observe(viewer, { attributes: true, attributeFilter: ['hidden'] });
+  }
+
+  /* ---------- 事件：记录当前查看的照片 + 拦截「设为背景」 ---------- */
+  function onCaptureClick(e) {
+    const t = e.target;
+    if (!t || !t.closest) return;
+
+    const holder = t.closest('[data-photo-id]');
+    if (holder) {
+      lastViewedId = holder.getAttribute('data-photo-id');
+      const b = holder.querySelector('.album-tile-meta b, b');
+      lastViewedName = b ? (b.textContent || '').trim() : '';
+    }
+
+    const bgBtn = t.closest('[data-photo-act="bg"]');
+    if (!bgBtn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const tile = bgBtn.closest('[data-photo-id]');
+    if (!tile) return;
+    const img = tile.querySelector('img');
+    const nameEl = tile.querySelector('.album-tile-meta b');
+    setBackground(
+      tile.getAttribute('data-photo-id'),
+      nameEl ? (nameEl.textContent || '').trim() : '相册照片',
+      img && img.getAttribute('src')
+    );
+  }
+
+  function onCaptureKey(e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const holder = t.closest('[data-photo-id]');
+    if (!holder) return;
+    lastViewedId = holder.getAttribute('data-photo-id');
+    const b = holder.querySelector('b');
+    lastViewedName = b ? (b.textContent || '').trim() : '';
+  }
+
+  /* ---------- 样式（只补必要的几条） ---------- */
+  function injectStyle() {
+    if (document.getElementById('wpStyle')) return;
+    const style = document.createElement('style');
+    style.id = 'wpStyle';
+    style.textContent = `
+      .album-tile { position: relative; }
+      .album-tile[data-bg-active] { outline: 2px solid #6366f1; outline-offset: -2px; }
+      .wp-badge {
+        position: absolute; left: 8px; top: 8px; z-index: 3;
+        padding: 2px 9px; border-radius: 999px;
+        font-size: 11px; line-height: 18px; font-weight: 600; color: #fff;
+        background: linear-gradient(135deg, #6366f1, #8b5cf6);
+        box-shadow: 0 6px 14px -6px rgba(99, 102, 241, .95);
+        pointer-events: none;
+      }
+      .wp-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+      /* 用户自己的照片不按「动漫人脸」的位置偏移，居中铺满更自然 */
+      html[data-bg="album"] body::before { background-position: center center, center center; }
+    `;
+    document.head.appendChild(style);
+  }
+
+  /* ---------- 启动 ---------- */
+  function boot() {
+    injectStyle();
+    injectHero();
+    injectViewer();
+    injectSettings();
+    observe();
+    document.addEventListener('click', onCaptureClick, true);
+    document.addEventListener('keydown', onCaptureKey, true);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshNow(); });
+    restore();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();
