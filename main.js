@@ -1,14 +1,14 @@
 // ============================================================
-// 入口文件：全站统一密码登录（SITE_PASSWORD）
+// 入口文件：统一访问密码 + 可选名册核验 + 访问日志
 //
-// 做法：在原有 Express 应用前面套一层「登录门卫」
-//   main.js（本文件，只做鉴权）
-//     └── server.js（原有任务管理业务，一个字没改）
+// 默认行为与原来一致：只校验 SITE_PASSWORD。
+// 设置 VISITOR_AUTH_ENABLED=1 后：
+//   1. 学生使用「姓名 + SITE_PASSWORD」登录；
+//   2. 教师使用「教师姓名 + TEACHER_PASSWORD」登录；
+//   3. 服务端签发带访客身份的签名 Cookie，并记录访问日志；
+//   4. ADMIN_VISITOR_NAMES 中的姓名可查看访问记录。
 //
-// 为什么这样拆：
-//   1. 不改动 server.js 的任何一行业务代码，风险最低
-//   2. 密码只从 Vercel 环境变量读，前端与仓库里都没有明文
-//   3. 登录态用「签名 Cookie」维持，无状态，不用数据库
+// 原有 server.js、任务表、用户设置和相册业务不需要改动。
 // ============================================================
 
 const express = require('express');
@@ -16,12 +16,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
-// ------------------------------------------------------------
-// 本地开发：自动加载 .env.local
-// ------------------------------------------------------------
-//   · Vercel 上环境变量由平台注入，不读文件，避免和平台值冲突
-//   · dotenv 默认不覆盖已存在的 process.env，所以命令行/平台的值优先级更高
-//   · 只读 .env.local，不读 .env，避免把别的项目的配置带进来
+// 本地开发读取 .env.local；Vercel 使用平台环境变量。
 if (!process.env.VERCEL) {
   try {
     require('dotenv').config({ path: path.join(__dirname, '.env.local') });
@@ -34,19 +29,15 @@ if (!process.env.VERCEL) {
   }
 }
 
+const visitorStore = require('./visitor-store');
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', resolveTrustProxy());
 app.use(express.json({ limit: '4mb' }));
 
-// ------------------------------------------------------------
-// 配置
-// ------------------------------------------------------------
 function resolveTrustProxy() {
-  // 可信代理跳数，直接决定 req.ip 取的是「真实客户端」还是「客户端自己填的值」。
-  //   · 显式设置 TRUST_PROXY 时以其为准：数字 = 跳数；false = 完全不信任；其余交给 Express（如 loopback）
-  //   · 未设置时：Vercel / 云函数（有反向代理）按 1 跳信任；本地直连一律不信任
-  // 注意：绝不能用 true（信任任意来源），否则任何人都能伪造 X-Forwarded-For 绕过限流。
+  // 数字表示可信代理跳数；本地默认不信任 X-Forwarded-For。
+  // 不要设置为 true，否则客户端可伪造来源 IP 绕过限流。
   const raw = (process.env.TRUST_PROXY || '').trim();
   if (raw) {
     if (/^\d+$/.test(raw)) return Number(raw);
@@ -57,41 +48,44 @@ function resolveTrustProxy() {
 }
 
 const TRUST_PROXY = resolveTrustProxy();
-
 const SITE_PASSWORD = (process.env.SITE_PASSWORD || '').trim();
+const TEACHER_PASSWORD_CONFIGURED = !!(process.env.TEACHER_PASSWORD || '').trim();
+const TEACHER_PASSWORD = (process.env.TEACHER_PASSWORD || SITE_PASSWORD).trim();
 const AUTH_ENABLED = SITE_PASSWORD.length > 0;
+const VISITOR_AUTH_ENABLED = AUTH_ENABLED && visitorStore.isEnabled();
 
-// P0 安全：生产环境未设置密码时不允许「裸奔」。
-// 之前只要忘了配 SITE_PASSWORD，整站（含接口）对所有人开放。
-// 如确实要公开无密码实例，显式设置 ALLOW_PUBLIC_SITE=1。
 const IS_PRODUCTION = process.env.VERCEL_ENV === 'production'
   || (process.env.NODE_ENV === 'production' && !process.env.VERCEL);
 const AUTH_REQUIRED_BUT_MISSING = IS_PRODUCTION
   && !AUTH_ENABLED
   && process.env.ALLOW_PUBLIC_SITE !== '1';
 
-// 签名密钥：优先 SESSION_SECRET；否则由密码派生（换密码 = 旧登录态全部失效）
+const SESSION_SECRET_CONFIGURED = !!(process.env.SESSION_SECRET || '').trim();
 const SESSION_SECRET = (process.env.SESSION_SECRET || crypto
   .createHash('sha256')
   .update('task-manager-gushuaitao|' + SITE_PASSWORD)
   .digest('hex')).trim();
 
-const COOKIE_NAME = 'tm_session';
-const SESSION_TTL_MS = Math.max(10, Number(process.env.SESSION_TTL_HOURS) || 168) * 3600 * 1000; // 默认 7 天
+const ADMIN_NAMES = new Set(
+  (process.env.ADMIN_VISITOR_NAMES || '顾帅涛')
+    .split(',')
+    .map((name) => name.trim())
+    .filter(Boolean)
+);
 
-// 登录失败限流（按 IP 内存计数）：默认 10 分钟内错 5 次，锁 15 分钟
+const COOKIE_NAME = 'tm_session';
+const ANON_COOKIE_NAME = 'tm_visitor';
+const SESSION_TTL_MS = Math.max(10, Number(process.env.SESSION_TTL_HOURS) || 168) * 3600 * 1000;
+const ANON_TTL_SECONDS = 365 * 24 * 3600;
+
+// 登录失败限流：默认 10 分钟内错 5 次，锁 15 分钟。
 const LOGIN_MAX_FAIL = Number(process.env.LOGIN_MAX_FAIL) || 5;
 const LOGIN_WINDOW_MS = (Number(process.env.LOGIN_WINDOW_MIN) || 10) * 60000;
 const LOGIN_BLOCK_MS = (Number(process.env.LOGIN_BLOCK_MIN) || 15) * 60000;
-
 const loginBuckets = new Map();
 
 function clientKey(req) {
-  // P0 安全修复：只使用 Express 依据 trust proxy 解析出的地址（req.ip），
-  // 不再直接读 X-Forwarded-For —— 那个头客户端可以随意填写。
-  // trust proxy = 0 时 Express 直接取 socket 地址，伪造的 XFF 完全无效；
-  // trust proxy = 1（Vercel）时 Express 取 XFF 最右侧由平台写入的真实地址，
-  // 客户端自己塞在左侧的假地址会被丢弃。
+  // 只信任 Express 按 trust proxy 解析出的地址，不直接读取可伪造的 XFF。
   const ip = req.ip || (req.socket && req.socket.remoteAddress) || '';
   return String(ip).replace(/^::ffff:/, '').trim() || 'unknown';
 }
@@ -127,7 +121,6 @@ function noteLoginFailure(key) {
   }
 }
 
-// 定期清理过期计数，.unref() 保证不阻止进程退出
 const bucketTimer = setInterval(() => {
   const now = Date.now();
   for (const [k, b] of loginBuckets) {
@@ -137,9 +130,6 @@ const bucketTimer = setInterval(() => {
 }, 60000);
 if (bucketTimer.unref) bucketTimer.unref();
 
-// ------------------------------------------------------------
-// 密码与 Cookie
-// ------------------------------------------------------------
 function safeEqualStr(a, b) {
   const ba = Buffer.from(String(a));
   const bb = Buffer.from(String(b));
@@ -147,10 +137,10 @@ function safeEqualStr(a, b) {
   return crypto.timingSafeEqual(ba, bb);
 }
 
-// 先哈希再比较，避免长度与内容泄露的时序差异
-function checkPassword(input) {
+function checkSecret(input, expected) {
+  // 先哈希再比较，避免长度与内容泄露的时序差异。
   const a = crypto.createHash('sha256').update(String(input)).digest();
-  const b = crypto.createHash('sha256').update(SITE_PASSWORD).digest();
+  const b = crypto.createHash('sha256').update(String(expected)).digest();
   return crypto.timingSafeEqual(a, b);
 }
 
@@ -158,20 +148,55 @@ function hmac(data) {
   return crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
 }
 
-function issueToken() {
-  const payload = `v1.${Date.now() + SESSION_TTL_MS}`;
+function issueToken(visitor) {
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  if (!visitor) {
+    // 兼容原来的纯密码登录模式。
+    const payload = `v1.${expiresAt}`;
+    return `${payload}.${hmac(payload)}`;
+  }
+
+  const encoded = Buffer.from(JSON.stringify({
+    name: visitor.name,
+    role: visitor.role,
+    rosterId: visitor.id
+  })).toString('base64url');
+  const payload = `v2.${expiresAt}.${encoded}`;
   return `${payload}.${hmac(payload)}`;
 }
 
 function verifyToken(token) {
-  if (typeof token !== 'string') return false;
+  if (typeof token !== 'string') return null;
   const parts = token.split('.');
-  if (parts.length !== 3) return false;
-  const [ver, expStr, sig] = parts;
-  if (ver !== 'v1') return false;
-  const exp = Number(expStr);
-  if (!Number.isFinite(exp) || exp <= Date.now()) return false;
-  return safeEqualStr(sig, hmac(`${ver}.${expStr}`));
+
+  if (parts.length === 3 && parts[0] === 'v1') {
+    const exp = Number(parts[1]);
+    if (!Number.isFinite(exp) || exp <= Date.now()) return null;
+    if (!safeEqualStr(parts[2], hmac(`v1.${parts[1]}`))) return null;
+    return { version: 1, expiresAt: exp, name: '', role: '', rosterId: null };
+  }
+
+  if (parts.length === 4 && parts[0] === 'v2') {
+    const exp = Number(parts[1]);
+    if (!Number.isFinite(exp) || exp <= Date.now()) return null;
+    if (!safeEqualStr(parts[3], hmac(`v2.${parts[1]}.${parts[2]}`))) return null;
+    try {
+      const data = JSON.parse(Buffer.from(parts[2], 'base64url').toString('utf8'));
+      if (!data || typeof data.name !== 'string' || !data.name) return null;
+      if (data.role !== 'student' && data.role !== 'teacher') return null;
+      return {
+        version: 2,
+        expiresAt: exp,
+        name: data.name.slice(0, 40),
+        role: data.role,
+        rosterId: typeof data.rosterId === 'string' ? data.rosterId : null
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  return null;
 }
 
 function parseCookies(req) {
@@ -183,7 +208,7 @@ function parseCookies(req) {
     const k = piece.slice(0, i).trim();
     if (!k || k in out) return;
     let v = piece.slice(i + 1).trim();
-    try { v = decodeURIComponent(v); } catch (e) { /* 保持原值 */ }
+    try { v = decodeURIComponent(v); } catch (_) { /* 保持原值 */ }
     out[k] = v;
   });
   return out;
@@ -191,38 +216,101 @@ function parseCookies(req) {
 
 function isHttps(req) {
   if (req.secure) return true;
-  // 只有在明确配置了可信代理时，才参考平台注入的协议头。
   if (TRUST_PROXY === false) return false;
   return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
 }
 
-function isAuthenticated(req) {
-  if (!AUTH_ENABLED) return true;
+function getSession(req) {
+  if (!AUTH_ENABLED) return { version: 0, name: '', role: '', rosterId: null };
   return verifyToken(parseCookies(req)[COOKIE_NAME]);
 }
 
-function setSessionCookie(req, res) {
-  const parts = [
-    `${COOKIE_NAME}=${encodeURIComponent(issueToken())}`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
-    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
-  ];
+function isAuthenticated(req) {
+  if (!AUTH_ENABLED) return true;
+  if (VISITOR_AUTH_ENABLED && !SESSION_SECRET_CONFIGURED) return false;
+  const session = getSession(req);
+  if (!session) return false;
+  // 名册模式只接受带访客身份的 v2 会话，旧纯密码会话必须重新登录。
+  return !VISITOR_AUTH_ENABLED || session.version === 2;
+}
+
+function isAdminRequest(req) {
+  if (!VISITOR_AUTH_ENABLED || !SESSION_SECRET_CONFIGURED) return false;
+  const session = getSession(req);
+  return !!(session && session.version === 2 && ADMIN_NAMES.has(session.name));
+}
+
+function publicVisitor(session) {
+  if (!session || session.version !== 2) return null;
+  return { name: session.name, role: session.role };
+}
+
+function appendCookie(req, res, value) {
+  const parts = [value, 'Path=/', 'HttpOnly', 'SameSite=Lax'];
   if (isHttps(req)) parts.push('Secure');
   res.append('Set-Cookie', parts.join('; '));
+}
+
+function setSessionCookie(req, res, visitor) {
+  appendCookie(req, res,
+    `${COOKIE_NAME}=${encodeURIComponent(issueToken(visitor))}; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`);
 }
 
 function clearSessionCookie(req, res) {
-  const parts = [`${COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
-  if (isHttps(req)) parts.push('Secure');
-  res.append('Set-Cookie', parts.join('; '));
+  appendCookie(req, res, `${COOKIE_NAME}=; Max-Age=0`);
 }
 
-// ------------------------------------------------------------
-// P0 安全：生产环境未配置 SITE_PASSWORD 时「拒绝服务」而非「无密码开放」
-//   这个中间件注册在所有业务路由之前，命中后直接终止请求。
-// ------------------------------------------------------------
+function ensureAnonymousId(req, res) {
+  const existing = parseCookies(req)[ANON_COOKIE_NAME];
+  if (existing && /^[a-zA-Z0-9-]{16,64}$/.test(existing)) return existing;
+  const id = crypto.randomUUID();
+  appendCookie(req, res, `${ANON_COOKIE_NAME}=${id}; Max-Age=${ANON_TTL_SECONDS}`);
+  return id;
+}
+
+async function recordVisit(req, res, details) {
+  if (!VISITOR_AUTH_ENABLED) return;
+  const session = getSession(req);
+  const visitor = details.visitor || null;
+  const name = details.name !== undefined
+    ? details.name
+    : (session && session.name) || '';
+
+  try {
+    await visitorStore.recordVisit({
+      visitorId: visitor ? visitor.id : (session && session.rosterId) || null,
+      name: String(name || '').slice(0, 40),
+      role: details.role || (visitor && visitor.role) || (session && session.role) || null,
+      event: details.event,
+      result: details.result,
+      path: details.path || req.path,
+      anonymousId: ensureAnonymousId(req, res),
+      userAgent: String(req.headers['user-agent'] || '').slice(0, 500),
+      ipHash: crypto.createHmac('sha256', SESSION_SECRET).update(clientKey(req)).digest('hex')
+    });
+  } catch (err) {
+    // 日志异常不能阻断正常访问；服务端保留错误供排查。
+    console.error('[visitor-access] 写入访问日志失败：', err && err.message);
+  }
+}
+
+function handleVisitorStoreError(res, err) {
+  if (err && err.code === 'NO_VISITOR_MIGRATION') {
+    return res.status(503).json({
+      success: false,
+      code: 'NO_VISITOR_MIGRATION',
+      message: '名册功能尚未初始化，请先执行 supabase/migration-v7-visitor-access.sql'
+    });
+  }
+  console.error('[visitor-access] 数据库操作失败：', err && err.message);
+  return res.status(503).json({
+    success: false,
+    code: 'VISITOR_STORE_UNAVAILABLE',
+    message: '名册服务暂时不可用，请稍后重试或联系管理员'
+  });
+}
+
+// 生产环境未配置访问密码时拒绝服务，避免整站裸奔。
 if (AUTH_REQUIRED_BUT_MISSING) {
   app.use((req, res) => {
     if (req.path.startsWith('/api/')) {
@@ -237,19 +325,15 @@ if (AUTH_REQUIRED_BUT_MISSING) {
   });
 }
 
-// ------------------------------------------------------------
-// 登录页
-// ------------------------------------------------------------
+// 登录页：未开启名册功能时仍显示原来的纯密码表单。
 app.get(['/login', '/login.html'], (req, res) => {
   if (!AUTH_ENABLED || isAuthenticated(req)) return res.redirect(302, '/');
   res.setHeader('Cache-Control', 'no-store');
+  recordVisit(req, res, { event: 'page_view', result: 'success', path: '/login', name: '' });
   res.sendFile(path.join(__dirname, 'public', 'login.html'));
 });
 
-// ------------------------------------------------------------
-// 登录 / 退出 / 状态
-// ------------------------------------------------------------
-app.post('/api/login', (req, res) => {
+app.post('/api/login', async (req, res) => {
   if (!AUTH_ENABLED) {
     return res.json({ success: true, auth: false, message: '未启用密码保护' });
   }
@@ -265,12 +349,69 @@ app.post('/api/login', (req, res) => {
     });
   }
 
-  const password = typeof (req.body || {}).password === 'string' ? (req.body || {}).password : '';
+  const body = req.body || {};
+  const password = typeof body.password === 'string' ? body.password : '';
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const entry = body.entry === 'teacher' ? 'teacher' : 'student';
+
   if (!password) {
-    return res.status(400).json({ success: false, code: 'EMPTY_PASSWORD', message: '请输入密码' });
+    return res.status(400).json({ success: false, code: 'EMPTY_PASSWORD', message: '请输入访问密码' });
+  }
+  if (VISITOR_AUTH_ENABLED && !name) {
+    return res.status(400).json({ success: false, code: 'EMPTY_NAME', message: '请输入姓名' });
+  }
+  if (VISITOR_AUTH_ENABLED && !visitorStore.isConfigured()) {
+    return res.status(503).json({
+      success: false,
+      code: 'VISITOR_AUTH_NOT_CONFIGURED',
+      message: '服务端缺少 SUPABASE_URL 或 SUPABASE_SERVICE_ROLE_KEY 配置'
+    });
+  }
+  if (VISITOR_AUTH_ENABLED && !SESSION_SECRET_CONFIGURED) {
+    return res.status(503).json({
+      success: false,
+      code: 'VISITOR_SESSION_NOT_CONFIGURED',
+      message: '名册模式必须配置独立的 SESSION_SECRET，不能使用访问密码派生密钥'
+    });
+  }
+  if (VISITOR_AUTH_ENABLED && entry === 'teacher' && !TEACHER_PASSWORD_CONFIGURED) {
+    return res.status(503).json({
+      success: false,
+      code: 'TEACHER_PASSWORD_NOT_CONFIGURED',
+      message: '教师入口尚未配置独立的 TEACHER_PASSWORD'
+    });
   }
 
-  if (!checkPassword(password)) {
+  let visitor = null;
+
+  if (VISITOR_AUTH_ENABLED) {
+    try {
+      visitor = await visitorStore.findEnabledByName(name);
+    } catch (err) {
+      return handleVisitorStoreError(res, err);
+    }
+
+    const expectedPassword = entry === 'teacher' ? TEACHER_PASSWORD : SITE_PASSWORD;
+    const passwordOk = checkSecret(password, expectedPassword);
+    const visitorOk = !!(visitor && visitor.role === entry);
+
+    if (!passwordOk || !visitorOk) {
+      noteLoginFailure(key);
+      await recordVisit(req, res, {
+        event: 'access_denied',
+        result: 'denied',
+        path: '/login',
+        name,
+        visitor: visitorOk ? visitor : null,
+        role: visitor && visitor.role
+      });
+      return res.status(401).json({
+        success: false,
+        code: 'VISITOR_LOGIN_FAILED',
+        message: '姓名或访问密码不正确，请检查后重新输入'
+      });
+    }
+  } else if (!checkSecret(password, SITE_PASSWORD)) {
     noteLoginFailure(key);
     return res.status(401).json({
       success: false,
@@ -280,8 +421,20 @@ app.post('/api/login', (req, res) => {
   }
 
   loginBuckets.delete(key);
-  setSessionCookie(req, res);
-  res.json({ success: true });
+  setSessionCookie(req, res, visitor);
+  if (VISITOR_AUTH_ENABLED) {
+    await recordVisit(req, res, {
+      event: 'access_granted',
+      result: 'success',
+      path: '/login',
+      name: visitor.name,
+      visitor
+    });
+  }
+  res.json({
+    success: true,
+    visitor: visitor ? { name: visitor.name, role: visitor.role } : null
+  });
 });
 
 app.post('/api/logout', (req, res) => {
@@ -290,14 +443,20 @@ app.post('/api/logout', (req, res) => {
 });
 
 app.get('/api/auth/status', (req, res) => {
-  res.json({ success: true, authEnabled: AUTH_ENABLED, authenticated: isAuthenticated(req) });
+  const session = getSession(req);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    success: true,
+    authEnabled: AUTH_ENABLED,
+    visitorAuthEnabled: VISITOR_AUTH_ENABLED,
+    authenticated: isAuthenticated(req),
+    visitor: publicVisitor(session),
+    isAdmin: isAdminRequest(req)
+  });
 });
 
-// ------------------------------------------------------------
-// 鉴权中间件：除白名单外，页面跳登录页、接口返回 401
-// ------------------------------------------------------------
+// 除白名单外，页面跳登录页、接口返回 401。
 const AUTH_WHITELIST = new Set(['/login', '/login.html', '/api/login', '/api/logout', '/api/auth/status']);
-
 app.use((req, res, next) => {
   if (!AUTH_ENABLED) return next();
   if (AUTH_WHITELIST.has(req.path)) return next();
@@ -310,52 +469,70 @@ app.use((req, res, next) => {
       message: '未登录或登录已过期，请重新登录'
     });
   }
-
   if (req.method === 'GET' || req.method === 'HEAD') return res.redirect(302, '/login');
   return res.status(401).send('未登录');
 });
 
-// ------------------------------------------------------------
-// 首页：注入退出登录脚本（原 index.html 不改）
-// ------------------------------------------------------------
+function requireAdmin(req, res, next) {
+  if (!isAdminRequest(req)) {
+    return res.status(403).json({
+      success: false,
+      code: 'ADMIN_REQUIRED',
+      message: '只有站点管理员可以查看访问记录'
+    });
+  }
+  next();
+}
+
+app.get(['/admin/visits', '/admin-visits.html'], requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  recordVisit(req, res, { event: 'page_view', result: 'success', path: '/admin/visits' });
+  res.sendFile(path.join(__dirname, 'public', 'admin-visits.html'));
+});
+
+app.get('/api/admin/visits', requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const items = await visitorStore.listVisits({
+      limit: req.query.limit,
+      name: typeof req.query.name === 'string' ? req.query.name.trim() : '',
+      result: typeof req.query.result === 'string' ? req.query.result.trim() : ''
+    });
+    res.json({ success: true, data: { items } });
+  } catch (err) {
+    handleVisitorStoreError(res, err);
+  }
+});
+
+// 首页注入退出登录、管理员入口、每日文案与背景脚本，原 index.html 不改。
 app.get(['/', '/index.html'], (req, res, next) => {
   fs.readFile(path.join(__dirname, 'public', 'index.html'), 'utf8', (err, html) => {
     if (err) return next(err);
     if (AUTH_ENABLED && html.indexOf('auth-ui.js') === -1) {
       html = html.replace('</body>', '  <script src="/auth-ui.js"></script>\n</body>');
     }
+    recordVisit(req, res, { event: 'page_view', result: 'success', path: '/' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.send(html);
   });
 });
 
-// ------------------------------------------------------------
-// 用户设置（页面背景等）：存 Supabase，换设备可同步
-//   故意挂在鉴权中间件之后、server.js 之前，接口自动受密码保护
-// ------------------------------------------------------------
+// 原有用户设置与业务应用保持不动。
 app.use(require('./routes/user-settings'));
-
-// ------------------------------------------------------------
-// 交给原有业务应用（server.js 原封不动）
-// ------------------------------------------------------------
 app.use(require('./server'));
 
-// ------------------------------------------------------------
-// 启动（本地 npm start 用；Vercel 只调用导出的 app）
-// ------------------------------------------------------------
 const PORT = process.env.PORT || 3000;
-
 if (require.main === module) {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`✅ 任务管理系统已启动：http://localhost:${PORT}`);
-    console.log(`🔧 trust proxy = ${JSON.stringify(TRUST_PROXY)}（限流取 IP 依据，false 表示不信任任何 X-Forwarded-For）`);
+    console.log(`🔧 trust proxy = ${JSON.stringify(TRUST_PROXY)}`);
     if (AUTH_REQUIRED_BUT_MISSING) {
-      console.log('⛔ 生产环境未配置 SITE_PASSWORD：已拒绝服务（设置密码后重新部署）');
+      console.log('⛔ 生产环境未配置 SITE_PASSWORD：已拒绝服务');
+    } else if (VISITOR_AUTH_ENABLED) {
+      console.log('🪪 已启用名册核验与访问日志');
     } else {
-      console.log(AUTH_ENABLED
-        ? `🔒 已启用统一密码登录（有效期 ${Math.round(SESSION_TTL_MS / 3600000)} 小时）`
-        : '🔓 未设置 SITE_PASSWORD，当前为开发环境，站点没有密码保护');
+      console.log(AUTH_ENABLED ? '🔒 已启用统一密码登录' : '🔓 当前为开发环境，未启用密码保护');
     }
   });
 }
