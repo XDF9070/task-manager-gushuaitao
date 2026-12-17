@@ -246,7 +246,7 @@
     init();
     TAB = 'train';
     render();
-    loadBody(true).then(function () { if (isActive()) render(); });
+    loadBody(true).then(function () { render(); });
   }
   function isActive() {
     var v = D.getElementById('viewFitness');
