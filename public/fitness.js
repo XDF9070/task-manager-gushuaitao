@@ -322,7 +322,7 @@
     } else if (doneAll) {
       var cm = dayMeta(doneDayId);
       hero = '<div class="fc-hero"><div class="fc-rows">' +
-        '<span class="fc-pill" style="background:rgba(127,178,255,.18);color:#a9c9ff">今日已完成 ✓</span>' +
+        '<span class="fc-pill" style="background:rgba(167,139,250,.24);color:#e5dbff">今日已完成 ✓</span>' +
         '<h3>' + esc(cm.full) + '</h3>' +
         '<p class="fc-meta">今天这一格已经练完了。<br>下一格：<b>' + esc(nextMeta.full) + '</b>' +
           (dayId === 'rest' ? ' · 明天好好休息' : ' · 明天接着练') + '</p>' +
@@ -351,6 +351,11 @@
           '<button class="fc-btn ghost" data-fc="look" data-day="' + dayId + '">看动作</button>' +
         '</div></div></div>';
     }
+
+    // 今日卡片右侧的循环进度环（纯装饰，数值来自当前循环位置）
+    var ringDeg = Math.round(((S.cycle.idx + 1) / 4) * 360);
+    hero = hero.replace('<div class="fc-hero"><div class="fc-rows">',
+      '<div class="fc-hero"><div class="fc-hero-art"><div class="fc-ring-deco" style="--deg:' + ringDeg + 'deg"><span>' + (S.cycle.idx + 1) + '/4</span></div></div><div class="fc-rows">');
 
     // 循环进度
     var steps = CYCLE.map(function (k, i) {
