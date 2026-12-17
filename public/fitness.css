@@ -44,6 +44,17 @@
 .fc-tab:hover { color: var(--text); }
 .fc-tab.on { background: linear-gradient(135deg,#8b5cf6,#6c5ce7); color: #fff; box-shadow: 0 8px 18px -10px rgba(108,92,231,.95); }
 
+/* 云端同步状态小标 */
+.fc-sync {
+  border: 1px solid var(--border); background: var(--bg-deep); color: var(--text-3);
+  border-radius: 999px; padding: 6px 11px; font-size: 11.5px; font-weight: 700;
+  cursor: pointer; font-family: inherit; white-space: nowrap; transition: .16s; line-height: 1.4;
+}
+.fc-sync:hover { color: var(--text); border-color: var(--fc-a); }
+.fc-sync.on { color: #16a34a; border-color: rgba(22,163,74,.35); background: rgba(22,163,74,.08); }
+.fc-sync.err { color: var(--fc-warn); border-color: rgba(245,166,35,.35); background: rgba(245,166,35,.08); }
+[data-theme="dark"] .fc-sync.on { color: #4ade80; }
+
 /* ---------- 通用 ---------- */
 .fc-wrap { display: flex; flex-direction: column; gap: 16px; max-width: 900px; }
 .fc-card {

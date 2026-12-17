@@ -3,7 +3,9 @@
    ------------------------------------------------------------
    设计：
    - 身体数据走站点原有接口 /api/body-measurements（数据不迁移、不丢）
-   - 训练记录（计划/组数/重量/循环进度）存 localStorage，纯前端，无需改数据库
+   - 训练记录（计划/组数/重量/循环进度）走 /api/user-settings 的 prefs.fitness
+     存到 Supabase，换设备/清缓存后登录同一站点即自动同步；localStorage 作为
+     离线缓存与降级（接口不可用或尚未登录时退回本地，功能不中断）。
    - 计划为「练三休一 · 背 → 胸 → 臀腿 → 休」循环
    - 对外只暴露 window.FitnessCenter.open()
    ============================================================ */
@@ -12,6 +14,7 @@
 
   var KEY = 'tm_fitness_v1';
   var API_BODY = '/api/body-measurements';
+  var API_SETTINGS = '/api/user-settings';
 
   /* ================= 计划数据 ================= */
   var CYCLE = ['back', 'chest', 'legs', 'rest'];
@@ -104,6 +107,8 @@
   var S = null, TAB = 'train', CHART = 'weight';
   var body = { records: [], loading: false, loaded: false, error: null };
   var SES = null, REST = null, clockT = null, restT = null;
+  /* 跨设备同步状态：online=服务端可用 / local=仅本地 / syncing / error */
+  var SYNC = { mode: 'local', saving: false, lastAt: 0, saveT: null };
 
   function seed() {
     return {
@@ -126,8 +131,88 @@
       return o;
     } catch (e) { return seed(); }
   }
-  function save() {
+  /* ---------- 跨设备同步：把整份健身状态存进 user_settings.prefs.fitness ----------
+     设计要点（不改数据库、不加新表）：
+       · 站点已有 /api/user-settings 的 GET/PUT，prefs 是 jsonb 且 PUT 为合并写入，
+         受统一密码保护。把整个 S 放到 prefs.fitness，即可零配置跨设备同步。
+       · 每条存档带 rev（毫秒时间戳）+ device（本次设备 id），拉取时用 rev 比较，
+          newer 覆盖 older；本地有未上传改动时不许远端覆盖。
+       · 接口不可用/未登录时自动降级为纯 localStorage，功能不中断。
+  --------------------------------------------------------------------------- */
+  function deviceId() {
+    try {
+      var id = localStorage.getItem('tm_fitness_device');
+      if (!id) { id = Math.random().toString(36).slice(2, 10); localStorage.setItem('tm_fitness_device', id); }
+      return id;
+    } catch (e) { return 'anon'; }
+  }
+  function stamp() {
+    S.rev = Math.max(Date.now(), (S.rev || 0) + 1);
+    S.device = deviceId();
+  }
+  function saveLocal() {
     try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+  }
+
+  // 保存：先写本地（即时生效），再防抖写服务端
+  function save() {
+    stamp();
+    saveLocal();
+    clearTimeout(SYNC.saveT);
+    SYNC.saveT = setTimeout(pushRemote, 350);
+  }
+  function saveNow() { stamp(); saveLocal(); pushRemote(); }
+
+  function pushRemote() {
+    if (SYNC.saving) { SYNC.dirty = true; return Promise.resolve(); }
+    SYNC.saving = true;
+    var snap = JSON.parse(JSON.stringify(S));
+    return fetch(API_SETTINGS, {
+      method: 'PUT', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefs: { fitness: snap } })
+    })
+      .then(function (r) { return r.json().catch(function () { return {}; }); })
+      .then(function (j) {
+        if (j && j.success === false) throw new Error((j && j.message) || '保存失败');
+        SYNC.mode = 'online'; SYNC.tried = true; SYNC.lastAt = Date.now();
+      })
+      .catch(function () { SYNC.mode = 'local'; SYNC.tried = true; })
+      .then(function () {
+        SYNC.saving = false;
+        if (SYNC.dirty) { SYNC.dirty = false; pushRemote(); }
+      });
+  }
+
+  // 拉取：与新存档比较 rev。localDirty 时本地优先，先上传再以本地为准。
+  function pullRemote() {
+    return fetch(API_SETTINGS, { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) { return r.json().catch(function () { return {}; }); })
+      .then(function (j) {
+        if (!j || j.success === false) throw new Error((j && j.message) || '读取失败');
+        SYNC.mode = 'online'; SYNC.tried = true;
+        var remote = j.data && j.data.prefs && j.data.prefs.fitness;
+        if (!remote || !remote.plan || !remote.plan.days) {
+          // 服务端还没有健身存档：把本地这份首次上传（若本地有实际数据）
+          if (hasData(S)) return pushRemote();
+          return;
+        }
+        var rrev = remote.rev || 0, lrev = S.rev || 0;
+        if (lrev > rrev) return pushRemote();       // 本地更新，推送覆盖
+        if (rrev > lrev) { applyRemote(remote); }   // 远端更新，覆盖本地
+      })
+      .catch(function () { SYNC.mode = 'local'; SYNC.tried = true; });
+  }
+  function markPlanEdited() { if (S && S.plan) S.plan.userEdited = true; }
+  function hasData(o) {
+    return !!(o && ((o.hist && o.hist.length) || (o.cycle && o.cycle.doneDate) ||
+      (o.perf && Object.keys(o.perf).length) || (o.plan && o.plan.userEdited)));
+  }
+  function applyRemote(remote) {
+    S = remote;
+    S.rev = remote.rev || Date.now();
+    saveLocal();
+    if (isActive()) render();
   }
 
   /* ================= 计算 ================= */
@@ -247,6 +332,15 @@
     TAB = 'train';
     render();
     loadBody(true).then(function () { render(); });
+    // 后台拉取服务端存档：每次进入本页都拉（切导航、刷新都会触发），
+    // 两设备交替使用时能及时拿到对方的最新进度；拉取带 rev 比较，不会覆盖本地较新数据。
+    if (!SYNC.pulling && !SES) {
+      SYNC.pulling = true;
+      pullRemote().then(function () {
+        SYNC.pulling = false;
+        if (isActive()) render();
+      });
+    }
   }
   function isActive() {
     var v = D.getElementById('viewFitness');
@@ -281,18 +375,25 @@
   }
 
   /* ================= 渲染 ================= */
+  function syncChip() {
+    if (SYNC.mode === 'online') return '<button class="fc-sync on" data-fc="sync" title="数据已存到云端，点击可立即同步">☁ 已同步</button>';
+    if (SYNC.mode === 'local' && SYNC.tried) return '<button class="fc-sync err" data-fc="sync" title="云端不可用，数据暂存在本机，点击重试">⚠ 仅本机</button>';
+    return '<button class="fc-sync" data-fc="sync" title="点击同步到云端">☁ 同步</button>';
+  }
+
   function render() {
     var host = D.getElementById('fcRender');
     if (!host) return;
     host.innerHTML =
       '<div class="fc-head">' +
         '<div class="fc-sub" style="margin:0">练三休一 · 背 → 胸 → 臀腿 → 休息，4 天一循环</div>' +
+        '<div style="display:flex;align-items:center;gap:10px">' + syncChip() +
         '<div class="fc-tabs">' +
           ['train|训练', 'data|数据', 'plan|计划'].map(function (x) {
             var p = x.split('|');
             return '<button class="fc-tab' + (TAB === p[0] ? ' on' : '') + '" data-fc="tab" data-tab="' + p[0] + '">' + p[1] + '</button>';
           }).join('') +
-        '</div>' +
+        '</div></div>' +
       '</div>' +
       (TAB === 'train' ? viewTrain() : TAB === 'data' ? viewData() : viewPlan());
     var v = D.getElementById('viewFitness');
@@ -709,11 +810,11 @@
         w0: num(D.getElementById('fcW0').value, 0)
       };
       if (idx != null) d.ex[idx] = obj; else d.ex.push(obj);
-      save(); closeSheet(); render(); toast('已保存');
+      markPlanEdited(); save(); closeSheet(); render(); toast('已保存');
     });
     if (idx != null) {
       D.getElementById('fcDel').addEventListener('click', function () {
-        d.ex.splice(idx, 1); save(); closeSheet(); render(); toast('已删除');
+        d.ex.splice(idx, 1); markPlanEdited(); save(); closeSheet(); render(); toast('已删除');
       });
     }
   }
@@ -896,6 +997,13 @@
     var t = e.target.closest('[data-fc]');
     if (!t) return;
     var act = t.getAttribute('data-fc');
+    if (act === 'sync') {
+      SYNC.tried = false;
+      pullRemote().then(function () { return pushRemote(); }).then(function () {
+        render(); toast(SYNC.mode === 'online' ? '已与云端同步' : '云端暂不可用，已存本机');
+      });
+      return;
+    }
     if (act === 'tab') { TAB = t.getAttribute('data-tab'); render(); return; }
     if (act === 'start') { startSession(t.getAttribute('data-day')); return; }
     if (act === 'look') { sheetDay(t.getAttribute('data-day')); return; }
@@ -908,7 +1016,7 @@
       var arr = S.plan.days[q[0]].ex, i = +q[1], j = act === 'up' ? i - 1 : i + 1;
       if (j < 0 || j >= arr.length) return;
       var tmp = arr[j]; arr[j] = arr[i]; arr[i] = tmp;
-      save(); render(); return;
+      markPlanEdited(); save(); render(); return;
     }
     if (act === 'restdone') {
       S.cycle.idx = (CYCLE.indexOf('rest') + 1) % 4;
