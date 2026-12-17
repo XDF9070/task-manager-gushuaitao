@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<title>访问记录 · 任务助手</title>
+<style>
+  :root { --brand:#6366f1; --ink:#202334; --muted:#73798c; --line:#e8eaf2; --bg:#f4f6fc; }
+  * { box-sizing:border-box; }
+  body { margin:0; color:var(--ink); background:var(--bg); font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif; }
+  header { position:sticky; top:0; z-index:5; background:rgba(255,255,255,.94); border-bottom:1px solid var(--line); backdrop-filter:blur(12px); }
+  .header-inner { max-width:1280px; margin:auto; padding:16px 24px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
+  h1 { margin:0; font-size:20px; }
+  .subtitle { margin:4px 0 0; color:var(--muted); font-size:12px; }
+  .actions { display:flex; gap:8px; }
+  button,.button { min-height:38px; padding:0 15px; border:1px solid var(--line); border-radius:10px; background:#fff; color:#42475a; font:600 13px inherit; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; justify-content:center; }
+  button:hover,.button:hover { border-color:#c9cdf8; color:var(--brand); }
+  button.primary { color:#fff; border-color:transparent; background:linear-gradient(135deg,#6366f1,#8b5cf6); }
+  main { max-width:1280px; margin:24px auto 40px; padding:0 24px; }
+  .panel { background:#fff; border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 24px rgba(40,45,90,.04); }
+  .filters { padding:16px; display:flex; flex-wrap:wrap; gap:10px; margin-bottom:16px; }
+  input,select { height:38px; padding:0 12px; border:1px solid var(--line); border-radius:10px; background:#fafbfe; color:var(--ink); font:13px inherit; outline:none; }
+  input { width:180px; }
+  input:focus,select:focus { border-color:var(--brand); box-shadow:0 0 0 3px rgba(99,102,241,.1); }
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:16px; }
+  .stat { padding:17px 18px; }
+  .stat-label { color:var(--muted); font-size:12px; }
+  .stat-value { margin-top:7px; font-size:25px; font-weight:700; }
+  #status { min-height:22px; margin:0 0 10px; color:var(--muted); font-size:13px; }
+  #status.error { color:#d84045; }
+  .table-wrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { padding:13px 14px; border-bottom:1px solid #eff1f6; text-align:left; vertical-align:middle; white-space:nowrap; }
+  th { color:#656b7e; background:#fafbfe; font-size:12px; font-weight:600; }
+  tbody tr:hover { background:#fafaff; }
+  tbody tr:last-child td { border-bottom:0; }
+  .name { font-weight:600; }
+  .badge { display:inline-flex; align-items:center; min-height:24px; padding:0 9px; border-radius:999px; font-size:12px; font-weight:600; }
+  .success { color:#18794e; background:#e9f8f0; }
+  .denied { color:#c7353b; background:#fff0f0; }
+  .role { color:#6558c8; background:#f0edff; }
+  .muted { color:var(--muted); }
+  .device { display:block; max-width:280px; overflow:hidden; text-overflow:ellipsis; color:var(--muted); }
+  .empty { padding:50px 20px; text-align:center; color:var(--muted); }
+  .note { margin:14px 2px 0; color:#8b90a0; font-size:12px; line-height:1.7; }
+  @media(max-width:760px) {
+    .header-inner,main { padding-left:14px; padding-right:14px; }
+    main { margin-top:14px; }
+    .stats { grid-template-columns:repeat(2,1fr); }
+    .filters { align-items:stretch; }
+    input { flex:1; min-width:140px; }
+    .device { max-width:190px; }
+    h1 { font-size:18px; }
+    .subtitle { display:none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-inner">
+    <div>
+      <h1>访问记录</h1>
+      <p class="subtitle">仅站点管理员可见 · 数据来自 site_visits</p>
+    </div>
+    <div class="actions">
+      <a class="button" href="/">返回任务助手</a>
+      <button type="button" id="logoutBtn">退出</button>
+    </div>
+  </div>
+</header>
+<main>
+  <form class="panel filters" id="filters">
+    <input id="nameFilter" type="text" maxlength="40" placeholder="按姓名精确筛选" aria-label="按姓名筛选">
+    <select id="resultFilter" aria-label="按核验结果筛选">
+      <option value="">全部结果</option>
+      <option value="success">成功</option>
+      <option value="denied">已拒绝</option>
+    </select>
+    <select id="limitFilter" aria-label="记录条数">
+      <option value="50">最近 50 条</option>
+      <option value="100" selected>最近 100 条</option>
+      <option value="200">最近 200 条</option>
+    </select>
+    <button class="primary" type="submit">查询</button>
+    <button type="button" id="resetBtn">重置</button>
+  </form>
+
+  <section class="stats">
+    <div class="panel stat"><div class="stat-label">当前加载记录</div><div class="stat-value" id="totalCount">—</div></div>
+    <div class="panel stat"><div class="stat-label">成功记录</div><div class="stat-value" id="successCount">—</div></div>
+    <div class="panel stat"><div class="stat-label">拒绝记录</div><div class="stat-value" id="deniedCount">—</div></div>
+    <div class="panel stat"><div class="stat-label">涉及姓名</div><div class="stat-value" id="nameCount">—</div></div>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+  <section class="panel table-wrap">
+    <table>
+      <thead><tr><th>时间</th><th>姓名</th><th>身份</th><th>行为</th><th>结果</th><th>页面</th><th>设备</th></tr></thead>
+      <tbody id="records"></tbody>
+    </table>
+    <div class="empty" id="empty" hidden>暂时没有符合条件的访问记录</div>
+  </section>
+  <p class="note">说明：姓名来自访客登录时的名册核验；访问保护开启前的打开页面记录可能为空名。IP 不保存明文，本页面也不展示完整匿名访客编号。</p>
+</main>
+<script>
+(function () {
+  var form = document.getElementById('filters');
+  var records = document.getElementById('records');
+  var empty = document.getElementById('empty');
+  var status = document.getElementById('status');
+  var eventNames = { page_view:'打开页面', access_granted:'核验通过', access_denied:'核验失败' };
+  var roleNames = { student:'学生', teacher:'教师' };
+
+  function cell(text, className) {
+    var td = document.createElement('td');
+    td.textContent = text || '—';
+    if (className) td.className = className;
+    return td;
+  }
+
+  function badge(text, className) {
+    var span = document.createElement('span');
+    span.className = 'badge ' + className;
+    span.textContent = text;
+    var td = document.createElement('td');
+    td.appendChild(span);
+    return td;
+  }
+
+  function formatTime(value) {
+    var date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value || '—';
+    return date.toLocaleString('zh-CN', { hour12:false });
+  }
+
+  function updateStats(items) {
+    var names = {};
+    var success = 0;
+    var denied = 0;
+    items.forEach(function (item) {
+      if (item.result === 'success') success += 1;
+      if (item.result === 'denied') denied += 1;
+      if (item.name_snapshot) names[item.name_snapshot] = true;
+    });
+    document.getElementById('totalCount').textContent = items.length;
+    document.getElementById('successCount').textContent = success;
+    document.getElementById('deniedCount').textContent = denied;
+    document.getElementById('nameCount').textContent = Object.keys(names).length;
+  }
+
+  function render(items) {
+    records.textContent = '';
+    items.forEach(function (item) {
+      var tr = document.createElement('tr');
+      tr.appendChild(cell(formatTime(item.created_at), 'muted'));
+      tr.appendChild(cell(item.name_snapshot || '未登记', 'name'));
+      tr.appendChild(item.role ? badge(roleNames[item.role] || item.role, 'role') : cell('—'));
+      tr.appendChild(cell(eventNames[item.event] || item.event));
+      tr.appendChild(badge(item.result === 'denied' ? '已拒绝' : '成功', item.result === 'denied' ? 'denied' : 'success'));
+      tr.appendChild(cell(item.path, 'muted'));
+      var device = cell(item.user_agent || '未知设备');
+      device.className = 'device';
+      device.title = item.user_agent || '';
+      tr.appendChild(device);
+      records.appendChild(tr);
+    });
+    empty.hidden = items.length > 0;
+    updateStats(items);
+  }
+
+  function load() {
+    status.className = '';
+    status.textContent = '正在读取访问记录…';
+    var params = new URLSearchParams();
+    var name = document.getElementById('nameFilter').value.trim();
+    var result = document.getElementById('resultFilter').value;
+    params.set('limit', document.getElementById('limitFilter').value);
+    if (name) params.set('name', name);
+    if (result) params.set('result', result);
+
+    fetch('/api/admin/visits?' + params.toString(), { credentials:'same-origin', cache:'no-store' })
+      .then(function (r) {
+        if (r.status === 401) { window.location.replace('/login'); throw new Error('登录已过期'); }
+        return r.json().then(function (data) { return { status:r.status, data:data }; });
+      })
+      .then(function (res) {
+        if (res.status !== 200 || !res.data.success) throw new Error(res.data.message || '读取失败');
+        var items = res.data.data.items || [];
+        render(items);
+        status.textContent = '已加载最近 ' + items.length + ' 条记录';
+      })
+      .catch(function (err) {
+        status.className = 'error';
+        status.textContent = err.message || '网络异常，请稍后重试';
+        render([]);
+      });
+  }
+
+  form.addEventListener('submit', function (event) { event.preventDefault(); load(); });
+  document.getElementById('resetBtn').addEventListener('click', function () {
+    document.getElementById('nameFilter').value = '';
+    document.getElementById('resultFilter').value = '';
+    document.getElementById('limitFilter').value = '100';
+    load();
+  });
+  document.getElementById('logoutBtn').addEventListener('click', function () {
+    fetch('/api/logout', { method:'POST', credentials:'same-origin' })
+      .catch(function () {})
+      .then(function () { window.location.replace('/login'); });
+  });
+  load();
+})();
+</script>
+</body>
+</html>
