@@ -76,6 +76,7 @@
     categories: '分类管理',
     album: '我的相册',
     body: '身体数据',
+    fitness: '健身中心',
     settings: '个性化设置',
     ai: 'AI 任务助手'
   };
@@ -973,7 +974,7 @@
   // ============================================================
   // 视图切换
   // ============================================================
-  const VIEW_KEYS = ['dashboard', 'today', 'calendar', 'tasks', 'plan', 'pomodoro', 'analytics', 'categories', 'album', 'body', 'settings', 'ai'];
+  const VIEW_KEYS = ['dashboard', 'today', 'calendar', 'tasks', 'plan', 'pomodoro', 'analytics', 'categories', 'album', 'body', 'fitness', 'settings', 'ai'];
 
   /* 刷新后回到上次停留的页面（存储不可用时自动回落首页，不报错） */
   function restoreView() {
@@ -1000,7 +1001,8 @@
       dashboard: 'viewDashboard', today: 'viewToday', calendar: 'viewCalendar',
       tasks: 'viewTasks', plan: 'viewPlan', pomodoro: 'viewPomodoro',
       analytics: 'viewAnalytics', categories: 'viewCategories',
-      settings: 'viewSettings', ai: 'viewAI', album: 'viewAlbum', body: 'viewBody'
+      settings: 'viewSettings', ai: 'viewAI', album: 'viewAlbum', body: 'viewBody',
+      fitness: 'viewFitness'
     };
     Object.entries(map).forEach(([k, id]) => {
       const el = document.getElementById(id);
@@ -1030,6 +1032,7 @@
     else if (v === 'categories') renderCategories();
     else if (v === 'album') loadAlbumData();
     else if (v === 'body') loadBodyData();
+    else if (v === 'fitness') { if (window.FitnessCenter) window.FitnessCenter.open(); }
     else if (v === 'settings') renderSettings();
     else if (v === 'ai') scheduleAIVerify();
     updateNavBadges();
