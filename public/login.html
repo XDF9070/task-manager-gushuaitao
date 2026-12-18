@@ -93,7 +93,7 @@
   .sub { margin: 0 0 22px; font-size: 13.5px; color: var(--muted); line-height: 1.6; }
   .entry-tabs {
     display: grid;
-    grid-template-columns: 1fr 1fr 1fr;
+    grid-template-columns: 1fr 1fr;
     gap: 5px;
     padding: 4px;
     margin-bottom: 18px;
@@ -230,8 +230,7 @@
 
   <form id="loginForm" autocomplete="off" novalidate>
     <div class="entry-tabs" id="entryTabs" hidden>
-      <button type="button" class="entry-tab active" data-entry="student" aria-pressed="true">学生访问</button>
-      <button type="button" class="entry-tab" data-entry="teacher" aria-pressed="false">教师入口</button>
+      <button type="button" class="entry-tab active" data-entry="student" aria-pressed="true">用户访问</button>
       <button type="button" class="entry-tab" data-entry="admin" aria-pressed="false">管理员入口</button>
     </div>
 
@@ -266,7 +265,7 @@
       <span class="spinner"></span>
       <span class="label">进入系统</span>
     </button>
-    <p class="pwd-hint" id="pwdHint" hidden>本班学生访问密码是 <b>bnm12341234</b></p>
+    <p class="pwd-hint" id="pwdHint" hidden>访问密码是 <b>bnm12341234</b></p>
   </form>
 
   <div class="foot">访问记录仅用于课程演示与访问统计。<br>任务助手 V3.0 · Powered by Supabase</div>
@@ -315,17 +314,14 @@
   }
 
   function updateEntry(entry) {
-    currentEntry = (entry === 'teacher' || entry === 'admin') ? entry : 'student';
+    currentEntry = entry === 'admin' ? 'admin' : 'student';
     var tabs = entryTabs.querySelectorAll('.entry-tab');
     Array.prototype.forEach.call(tabs, function (tab) {
       var active = tab.getAttribute('data-entry') === currentEntry;
       tab.classList.toggle('active', active);
       tab.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
-    if (currentEntry === 'teacher') {
-      passwordLabel.textContent = '教师口令';
-      input.placeholder = '请输入教师口令';
-    } else if (currentEntry === 'admin') {
+    if (currentEntry === 'admin') {
       passwordLabel.textContent = '管理员密码';
       input.placeholder = '请输入管理员密码';
     } else {
@@ -366,7 +362,7 @@
       nameField.hidden = false;
       entryTabs.hidden = false;
       nameInput.required = true;
-      sub.textContent = '请按名册选择入口并填写姓名：学生用访问密码，教师用教师口令，管理员用管理员密码。';
+      sub.textContent = '请选择入口并填写姓名：同学和老师用「用户访问」，管理员用「管理员入口」。';
       document.getElementById('pwdHint').hidden = false;
       nameInput.focus();
     })
