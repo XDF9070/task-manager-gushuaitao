@@ -64,6 +64,7 @@
       <p class="subtitle">仅站点管理员可见 · 数据来自 site_visits</p>
     </div>
     <div class="actions">
+      <a class="button" href="/admin/users">用户管理</a>
       <a class="button" href="/">返回任务助手</a>
       <button type="button" id="logoutBtn">退出</button>
     </div>
@@ -109,8 +110,8 @@
   var records = document.getElementById('records');
   var empty = document.getElementById('empty');
   var status = document.getElementById('status');
-  var eventNames = { page_view:'打开页面', access_granted:'核验通过', access_denied:'核验失败' };
-  var roleNames = { student:'学生', teacher:'教师' };
+  var eventNames = { page_view:'打开页面', access_granted:'核验通过', access_denied:'核验失败', user_created:'新增用户', user_updated:'编辑用户', user_deleted:'删除用户' };
+  var roleNames = { student:'学生', teacher:'教师', admin:'管理员' };
 
   function cell(text, className) {
     var td = document.createElement('td');
