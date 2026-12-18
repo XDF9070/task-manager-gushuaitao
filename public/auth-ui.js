@@ -43,35 +43,52 @@
     }
   }
 
+  function makeAdminLink(id, href, title, svg) {
+    var link = document.createElement('a');
+    link.id = id;
+    link.className = 'icon-btn';
+    link.href = href;
+    link.title = title;
+    link.setAttribute('aria-label', title);
+    link.style.marginRight = '2px';
+    link.innerHTML = svg;
+    return link;
+  }
+
   function mountAdminEntry() {
     fetch('/api/auth/status', { credentials: 'same-origin', cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (data) {
         if (!data || !data.isAdmin) return;
         var actions = document.querySelector('.topbar-actions');
-        if (!actions || document.getElementById('btnVisitLogs')) return;
+        if (!actions) return;
 
-        var link = document.createElement('a');
-        link.id = 'btnVisitLogs';
-        link.className = 'icon-btn';
-        link.href = '/admin/visits';
-        link.title = '访问记录';
-        link.setAttribute('aria-label', '查看访问记录');
-        link.style.marginRight = '2px';
-        link.innerHTML =
-          '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" ' +
-          'stroke-linecap="round" stroke-linejoin="round">' +
-          '<path d="M4 5.5h16v14H4z"/><path d="M8 9h8M8 12.5h8M8 16h5"/>' +
-          '</svg>';
+        var anchor = document.getElementById('btnLogout') || document.getElementById('userAvatar');
 
-        var logout = document.getElementById('btnLogout');
-        var avatar = document.getElementById('userAvatar');
-        if (logout && logout.parentNode === actions) {
-          actions.insertBefore(link, logout);
-        } else if (avatar && avatar.parentNode === actions) {
-          actions.insertBefore(link, avatar);
-        } else {
-          actions.appendChild(link);
+        function insertBeforeAnchor(el) {
+          if (anchor && anchor.parentNode === actions) actions.insertBefore(el, anchor);
+          else actions.appendChild(el);
+        }
+
+        // 用户管理（仅管理员可见）
+        if (!document.getElementById('btnUserManage')) {
+          insertBeforeAnchor(makeAdminLink(
+            'btnUserManage', '/admin/users', '用户管理',
+            '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" ' +
+            'stroke-linecap="round" stroke-linejoin="round">' +
+            '<circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/>' +
+            '<path d="M16.5 8.5h4M18.5 6.5v4"/></svg>'
+          ));
+        }
+
+        // 访问记录（仅管理员可见）
+        if (!document.getElementById('btnVisitLogs')) {
+          insertBeforeAnchor(makeAdminLink(
+            'btnVisitLogs', '/admin/visits', '查看访问记录',
+            '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" ' +
+            'stroke-linecap="round" stroke-linejoin="round">' +
+            '<path d="M4 5.5h16v14H4z"/><path d="M8 9h8M8 12.5h8M8 16h5"/></svg>'
+          ));
         }
       })
       .catch(function () { /* 入口加载失败不影响原任务页面 */ });
