@@ -1,12 +1,15 @@
 // ============================================================
-// 入口文件：统一访问密码 + 可选名册核验 + 访问日志
+// 入口文件：统一访问密码 + 名册核验 + 用户管理 + 访问日志
 //
 // 默认行为与原来一致：只校验 SITE_PASSWORD。
 // 设置 VISITOR_AUTH_ENABLED=1 后：
-//   1. 学生使用「姓名 + SITE_PASSWORD」登录；
-//   2. 教师使用「教师姓名 + TEACHER_PASSWORD」登录；
-//   3. 服务端签发带访客身份的签名 Cookie，并记录访问日志；
-//   4. ADMIN_VISITOR_NAMES 中的姓名可查看访问记录。
+//   1. 学生使用「姓名 + 访问密码」登录（学生入口）；
+//   2. 教师使用「教师姓名 + TEACHER_PASSWORD」登录（教师入口）；
+//   3. 管理员使用「管理员姓名 + 密码」登录（管理员入口），
+//      可进入「访问记录」和「用户管理」；
+//   4. 管理员可在「用户管理」中新增、编辑、禁用、删除用户并重置密码；
+//      为用户设置独立密码后，该用户改用独立密码登录。
+//   5. 管理员身份 = 角色为 admin，或姓名在 ADMIN_VISITOR_NAMES 中。
 //
 // 原有 server.js、任务表、用户设置和相册业务不需要改动。
 // ============================================================
@@ -30,6 +33,7 @@ if (!process.env.VERCEL) {
 }
 
 const visitorStore = require('./visitor-store');
+const { hashPassword, verifyPassword, passwordProblem } = require('./password');
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', resolveTrustProxy());
@@ -183,7 +187,7 @@ function verifyToken(token) {
     try {
       const data = JSON.parse(Buffer.from(parts[2], 'base64url').toString('utf8'));
       if (!data || typeof data.name !== 'string' || !data.name) return null;
-      if (data.role !== 'student' && data.role !== 'teacher') return null;
+      if (data.role !== 'student' && data.role !== 'teacher' && data.role !== 'admin') return null;
       return {
         version: 2,
         expiresAt: exp,
@@ -237,7 +241,10 @@ function isAuthenticated(req) {
 function isAdminRequest(req) {
   if (!VISITOR_AUTH_ENABLED || !SESSION_SECRET_CONFIGURED) return false;
   const session = getSession(req);
-  return !!(session && session.version === 2 && ADMIN_NAMES.has(session.name));
+  if (!(session && session.version === 2)) return false;
+  // 角色为 admin（用户管理里设置）或姓名在 ADMIN_VISITOR_NAMES 白名单里
+  if (session.role === 'admin') return true;
+  return ADMIN_NAMES.has(session.name);
 }
 
 function publicVisitor(session) {
@@ -302,6 +309,20 @@ function handleVisitorStoreError(res, err) {
       message: '名册功能尚未初始化，请先执行 supabase/migration-v7-visitor-access.sql'
     });
   }
+  if (err && err.code === 'NO_USER_MIGRATION') {
+    return res.status(503).json({
+      success: false,
+      code: 'NO_USER_MIGRATION',
+      message: '用户管理迁移尚未执行，请先执行 supabase/migration-v8-user-management.sql'
+    });
+  }
+  if (err && err.code === 'DUPLICATE_NAME') {
+    return res.status(409).json({
+      success: false,
+      code: 'DUPLICATE_NAME',
+      message: '已存在同名用户，请换一个姓名'
+    });
+  }
   console.error('[visitor-access] 数据库操作失败：', err && err.message);
   return res.status(503).json({
     success: false,
@@ -352,7 +373,7 @@ app.post('/api/login', async (req, res) => {
   const body = req.body || {};
   const password = typeof body.password === 'string' ? body.password : '';
   const name = typeof body.name === 'string' ? body.name.trim() : '';
-  const entry = body.entry === 'teacher' ? 'teacher' : 'student';
+  const entry = ['student', 'teacher', 'admin'].includes(body.entry) ? body.entry : 'student';
 
   if (!password) {
     return res.status(400).json({ success: false, code: 'EMPTY_PASSWORD', message: '请输入访问密码' });
@@ -391,19 +412,27 @@ app.post('/api/login', async (req, res) => {
       return handleVisitorStoreError(res, err);
     }
 
-    const expectedPassword = entry === 'teacher' ? TEACHER_PASSWORD : SITE_PASSWORD;
-    const passwordOk = checkSecret(password, expectedPassword);
-    const visitorOk = !!(visitor && visitor.role === entry);
+    const roleOk = !!(visitor && visitor.role === entry);
+    let passwordOk = false;
 
-    if (!passwordOk || !visitorOk) {
+    if (roleOk && visitor.password_hash) {
+      // 已设置独立密码的账号：只认独立密码，站点默认口令失效
+      passwordOk = await verifyPassword(password, visitor.password_hash);
+    } else {
+      // 未设置独立密码：沿用站点默认口令（教师=教师口令，学生/管理员=访问密码）
+      const expectedPassword = entry === 'teacher' ? TEACHER_PASSWORD : SITE_PASSWORD;
+      passwordOk = checkSecret(password, expectedPassword);
+    }
+
+    if (!roleOk || !passwordOk) {
       noteLoginFailure(key);
       await recordVisit(req, res, {
         event: 'access_denied',
         result: 'denied',
         path: '/login',
         name,
-        visitor: visitorOk ? visitor : null,
-        role: visitor && visitor.role
+        visitor: roleOk ? visitor : null,
+        role: visitor && roleOk ? visitor.role : null
       });
       return res.status(401).json({
         success: false,
@@ -423,6 +452,7 @@ app.post('/api/login', async (req, res) => {
   loginBuckets.delete(key);
   setSessionCookie(req, res, visitor);
   if (VISITOR_AUTH_ENABLED) {
+    if (visitor && visitor.id) await visitorStore.touchLastLogin(visitor.id);
     await recordVisit(req, res, {
       event: 'access_granted',
       result: 'success',
@@ -478,7 +508,7 @@ function requireAdmin(req, res, next) {
     return res.status(403).json({
       success: false,
       code: 'ADMIN_REQUIRED',
-      message: '只有站点管理员可以查看访问记录'
+      message: '只有站点管理员可以执行该操作'
     });
   }
   next();
@@ -490,6 +520,12 @@ app.get(['/admin/visits', '/admin-visits.html'], requireAdmin, (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'admin-visits.html'));
 });
 
+app.get(['/admin/users', '/admin-users.html'], requireAdmin, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  recordVisit(req, res, { event: 'page_view', result: 'success', path: '/admin/users' });
+  res.sendFile(path.join(__dirname, 'public', 'admin-users.html'));
+});
+
 app.get('/api/admin/visits', requireAdmin, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
@@ -499,6 +535,226 @@ app.get('/api/admin/visits', requireAdmin, async (req, res) => {
       result: typeof req.query.result === 'string' ? req.query.result.trim() : ''
     });
     res.json({ success: true, data: { items } });
+  } catch (err) {
+    handleVisitorStoreError(res, err);
+  }
+});
+
+// ============================================================
+// 用户管理（仅管理员）
+//   GET    /api/admin/users        用户列表（可按姓名/角色/状态筛选）
+//   POST   /api/admin/users        新增用户
+//   PATCH  /api/admin/users/:id    编辑用户 / 改角色 / 启用禁用 / 重置密码
+//   DELETE /api/admin/users/:id    删除用户
+// ============================================================
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ROLE_SET = new Set(visitorStore.ROLES);
+const DEFAULT_CLASS_NAME = '软件工程（专升本）2602班';
+
+function cleanText(value, maxLen) {
+  return typeof value === 'string' ? value.trim().slice(0, maxLen) : '';
+}
+
+function nameProblem(name) {
+  if (!name) return '请输入姓名';
+  if (name.length > 40) return '姓名不能超过 40 个字';
+  if (/[\u0000-\u001f\u007f]/.test(name)) return '姓名包含非法字符';
+  return '';
+}
+
+function adminSession(req) {
+  const session = getSession(req);
+  return {
+    rosterId: (session && session.rosterId) || null,
+    name: (session && session.name) || ''
+  };
+}
+
+async function logUserAction(req, res, details) {
+  try {
+    await recordVisit(req, res, {
+      event: details.event,
+      result: 'success',
+      path: details.path || '/admin/users',
+      name: details.targetName,
+      role: details.targetRole,
+      visitorId: details.targetId || null
+    });
+  } catch (_) {
+    // 审计日志写入失败不影响用户管理操作本身
+  }
+}
+
+app.get('/api/admin/users', requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const items = await visitorStore.listUsers();
+    const q = cleanText(req.query.q, 40).toLowerCase();
+    const role = cleanText(req.query.role, 12);
+    const status = cleanText(req.query.status, 12);
+
+    const roleRank = { admin: 0, teacher: 1, student: 2 };
+    let filtered = items.filter((u) => {
+      if (q && !String(u.name).toLowerCase().includes(q)) return false;
+      if (ROLE_SET.has(role) && u.role !== role) return false;
+      if (status === 'enabled' && !u.enabled) return false;
+      if (status === 'disabled' && u.enabled) return false;
+      return true;
+    });
+    filtered.sort((a, b) => (roleRank[a.role] - roleRank[b.role])
+      || String(a.name).localeCompare(String(b.name), 'zh-CN'));
+
+    const counts = {
+      total: items.length,
+      enabled: items.filter((u) => u.enabled).length,
+      disabled: items.filter((u) => !u.enabled).length,
+      admin: items.filter((u) => u.role === 'admin').length,
+      teacher: items.filter((u) => u.role === 'teacher').length,
+      student: items.filter((u) => u.role === 'student').length
+    };
+    const me = adminSession(req);
+    res.json({ success: true, data: { items: filtered, counts, me: { id: me.rosterId, name: me.name } } });
+  } catch (err) {
+    handleVisitorStoreError(res, err);
+  }
+});
+
+app.post('/api/admin/users', requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const body = req.body || {};
+  const name = cleanText(body.name, 41);
+  const role = typeof body.role === 'string' && ROLE_SET.has(body.role) ? body.role : '';
+  const className = cleanText(body.className, 61) || DEFAULT_CLASS_NAME;
+  const enabled = body.enabled !== false;
+
+  const nErr = nameProblem(name);
+  if (nErr) return res.status(400).json({ success: false, code: 'INVALID_NAME', message: nErr });
+  if (!role) return res.status(400).json({ success: false, code: 'INVALID_ROLE', message: '请选择正确的角色（学生 / 教师 / 管理员）' });
+  if (className.length > 60) return res.status(400).json({ success: false, code: 'INVALID_CLASS', message: '班级名称不能超过 60 个字' });
+
+  let passwordHash = null;
+  if (typeof body.password === 'string' && body.password !== '') {
+    const pErr = passwordProblem(body.password);
+    if (pErr) return res.status(400).json({ success: false, code: 'INVALID_PASSWORD', message: pErr });
+    passwordHash = await hashPassword(body.password);
+  }
+
+  try {
+    const user = await visitorStore.createUser({ name, role, className, enabled, passwordHash });
+    await logUserAction(req, res, {
+      event: 'user_created', targetName: user.name, targetRole: user.role, targetId: user.id,
+      path: `/admin/users/new/${encodeURIComponent(user.name)}`
+    });
+    res.status(201).json({ success: true, data: user });
+  } catch (err) {
+    handleVisitorStoreError(res, err);
+  }
+});
+
+app.patch('/api/admin/users/:id', requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const id = String(req.params.id || '');
+  if (!UUID_RE.test(id)) return res.status(400).json({ success: false, code: 'INVALID_ID', message: '用户编号不正确' });
+
+  const body = req.body || {};
+  const me = adminSession(req);
+  const isSelf = !!(me.rosterId && me.rosterId === id);
+
+  let target;
+  try {
+    target = await visitorStore.findUserById(id);
+  } catch (err) {
+    return handleVisitorStoreError(res, err);
+  }
+  if (!target) return res.status(404).json({ success: false, code: 'USER_NOT_FOUND', message: '用户不存在或已被删除' });
+
+  const patch = {};
+  if (body.name !== undefined) {
+    const name = cleanText(body.name, 41);
+    const nErr = nameProblem(name);
+    if (nErr) return res.status(400).json({ success: false, code: 'INVALID_NAME', message: nErr });
+    if (isSelf && name !== target.name) {
+      return res.status(400).json({ success: false, code: 'CANNOT_RENAME_SELF', message: '不能修改自己的姓名，请用其他管理员账号操作' });
+    }
+    if (name !== target.name) patch.name = name;
+  }
+  if (body.role !== undefined) {
+    if (typeof body.role !== 'string' || !ROLE_SET.has(body.role)) {
+      return res.status(400).json({ success: false, code: 'INVALID_ROLE', message: '请选择正确的角色（学生 / 教师 / 管理员）' });
+    }
+    if (isSelf && body.role !== target.role) {
+      return res.status(400).json({ success: false, code: 'CANNOT_CHANGE_OWN_ROLE', message: '不能修改自己的角色，避免失去管理员权限' });
+    }
+    if (body.role !== target.role) patch.role = body.role;
+  }
+  if (body.className !== undefined) {
+    const className = cleanText(body.className, 61);
+    if (className.length > 60) return res.status(400).json({ success: false, code: 'INVALID_CLASS', message: '班级名称不能超过 60 个字' });
+    if (className !== (target.class_name || '')) patch.className = className;
+  }
+  if (body.enabled !== undefined) {
+    const enabled = body.enabled !== false;
+    if (isSelf && !enabled) {
+      return res.status(400).json({ success: false, code: 'CANNOT_DISABLE_SELF', message: '不能禁用当前登录的管理员账号' });
+    }
+    if (enabled !== (target.enabled !== false)) patch.enabled = enabled;
+  }
+  if (typeof body.password === 'string' && body.password !== '') {
+    const pErr = passwordProblem(body.password);
+    if (pErr) return res.status(400).json({ success: false, code: 'INVALID_PASSWORD', message: pErr });
+    patch.passwordHash = await hashPassword(body.password);
+  } else if (body.clearPassword === true) {
+    patch.passwordHash = null;
+  }
+
+  if (!Object.keys(patch).length) {
+    return res.status(400).json({ success: false, code: 'NO_CHANGES', message: '没有需要保存的修改' });
+  }
+
+  try {
+    const user = await visitorStore.updateUser(id, patch);
+    const changed = [];
+    if (patch.name !== undefined) changed.push('name');
+    if (patch.role !== undefined) changed.push('role');
+    if (patch.enabled !== undefined) changed.push('enabled');
+    if (patch.className !== undefined) changed.push('className');
+    if (patch.passwordHash !== undefined) changed.push('password');
+    await logUserAction(req, res, {
+      event: 'user_updated', targetName: user.name, targetRole: user.role, targetId: user.id,
+      path: `/admin/users/${encodeURIComponent(user.name)}/${changed.join(',') || 'update'}`
+    });
+    res.json({ success: true, data: user });
+  } catch (err) {
+    handleVisitorStoreError(res, err);
+  }
+});
+
+app.delete('/api/admin/users/:id', requireAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const id = String(req.params.id || '');
+  if (!UUID_RE.test(id)) return res.status(400).json({ success: false, code: 'INVALID_ID', message: '用户编号不正确' });
+
+  const me = adminSession(req);
+  if (me.rosterId && me.rosterId === id) {
+    return res.status(400).json({ success: false, code: 'CANNOT_DELETE_SELF', message: '不能删除当前登录的管理员账号' });
+  }
+
+  let target;
+  try {
+    target = await visitorStore.findUserById(id);
+  } catch (err) {
+    return handleVisitorStoreError(res, err);
+  }
+  if (!target) return res.status(404).json({ success: false, code: 'USER_NOT_FOUND', message: '用户不存在或已被删除' });
+
+  try {
+    await visitorStore.deleteUser(id);
+    await logUserAction(req, res, {
+      event: 'user_deleted', targetName: target.name, targetRole: target.role, targetId: null,
+      path: `/admin/users/${encodeURIComponent(target.name)}/delete`
+    });
+    res.json({ success: true });
   } catch (err) {
     handleVisitorStoreError(res, err);
   }
