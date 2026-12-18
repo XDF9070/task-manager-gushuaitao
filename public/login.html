@@ -192,6 +192,19 @@
   }
   button.submit.loading .spinner { display: block; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  .pwd-hint {
+    margin: 14px 0 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: #f3f4ff;
+    border: 1px solid #e3e5fb;
+    text-align: center;
+    font-size: 12.5px;
+    line-height: 1.7;
+    color: #5b6180;
+    word-break: break-all;
+  }
+  .pwd-hint b { color: var(--brand); font-weight: 700; letter-spacing: .3px; }
   .foot { margin-top: 20px; padding-top: 16px; border-top: 1px solid #eef0f7; text-align: center; font-size: 12px; color: #9aa0b4; line-height: 1.7; }
   .shake { animation: shake .32s cubic-bezier(.36, .07, .19, .97); }
   @keyframes shake {
@@ -253,6 +266,7 @@
       <span class="spinner"></span>
       <span class="label">进入系统</span>
     </button>
+    <p class="pwd-hint" id="pwdHint" hidden>本班学生访问密码是 <b>bnm12341234</b></p>
   </form>
 
   <div class="foot">访问记录仅用于课程演示与访问统计。<br>任务助手 V3.0 · Powered by Supabase</div>
@@ -353,6 +367,7 @@
       entryTabs.hidden = false;
       nameInput.required = true;
       sub.textContent = '请按名册选择入口并填写姓名：学生用访问密码，教师用教师口令，管理员用管理员密码。';
+      document.getElementById('pwdHint').hidden = false;
       nameInput.focus();
     })
     .catch(function () {
