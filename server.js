@@ -144,6 +144,89 @@ function fail(res, status, code, message, extra) {
 }
 
 // ============================================================
+// 数据归属（v9 数据隔离）
+//   · 每个业务行有 owner_id（= visitor_roster.id）
+//   · 普通用户：只能读写 owner_id = 自己的数据
+//   · 管理员：默认也是自己的数据；?owner=all 查看/管理全部，
+//             ?owner=<rosterId> 查看/管理指定用户
+//   · 旧的单密码模式（req.auth 为空）或尚未执行 v9 迁移时：
+//     保持原来的共享行为，不崩溃
+// ============================================================
+const OWNER_QUERY = 'owner';
+
+function hasOwnerColumn(caps, table) {
+  return !!(caps && caps.owner && caps.owner[table]);
+}
+
+async function ownerScope(req) {
+  const caps = await detectCapabilities();
+  const ctx = {
+    enabled: false, isAdmin: false, rosterId: null,
+    scope: 'off', filter: null, writeOwner: null
+  };
+  if (!caps.ownerReady) return ctx;
+  const auth = req.auth;
+  if (!auth || !auth.rosterId) return ctx;
+
+  ctx.enabled = true;
+  ctx.isAdmin = !!auth.isAdmin;
+  ctx.rosterId = auth.rosterId;
+  ctx.writeOwner = auth.rosterId;
+  ctx.scope = 'own';
+  ctx.filter = auth.rosterId;
+
+  if (ctx.isAdmin) {
+    const raw = typeof req.query[OWNER_QUERY] === 'string' ? req.query[OWNER_QUERY].trim() : '';
+    if (raw === 'all') {
+      ctx.scope = 'all';
+      ctx.filter = null;
+      return ctx;
+    }
+    if (raw && raw !== 'own' && raw !== auth.rosterId && UUID_RE.test(raw)) {
+      const { data } = await supabase.from('visitor_roster').select('id').eq('id', raw).maybeSingle();
+      if (data && data.id) {
+        ctx.scope = 'user';
+        ctx.filter = data.id;
+        ctx.writeOwner = data.id;
+      }
+    }
+  }
+  return ctx;
+}
+
+// 给查询追加归属人过滤：只读取 / 只修改自己的数据（管理员 scope=all 时 filter 为 null，不过滤）
+function scopeQuery(q, ctx, caps, table) {
+  if (ctx.enabled && ctx.filter && hasOwnerColumn(caps, table)) {
+    return q.eq('owner_id', ctx.filter);
+  }
+  return q;
+}
+
+// 把「按归属人区分」的批量更新收敛到某一行所属的归属人（如分类改名同步任务）
+function scopeToRowOwner(q, row, caps, table) {
+  if (!hasOwnerColumn(caps, table) || !row) return q;
+  if (row.owner_id) return q.eq('owner_id', row.owner_id);
+  return q.is('owner_id', null);
+}
+
+// 写入时带上归属人；ownerId 可显式指定（如子任务 / 事件跟随父任务）
+function withOwner(row, ctx, caps, table, ownerId) {
+  if (ctx.enabled && hasOwnerColumn(caps, table)) {
+    row.owner_id = ownerId || ctx.writeOwner || ctx.rosterId;
+  }
+  return row;
+}
+
+// 读取单条任务并校验归属：找不到（或不属于当前范围）返回 null
+async function findScopedTask(taskId, ctx, caps) {
+  let q = supabase.from('tasks').select('*').eq('id', taskId);
+  q = scopeQuery(q, ctx, caps, 'tasks');
+  const { data, error } = await q.limit(1);
+  if (error) return { error };
+  return { task: data && data[0] ? data[0] : null };
+}
+
+// ============================================================
 // 能力探测：数据库是否已执行 V3 迁移
 //   - 列：status / repeat_type / repeat_until / series_id / category / completed_at
 //   - 表：subtasks / pomodoro_sessions / task_events / categories
@@ -151,6 +234,8 @@ function fail(res, status, code, message, extra) {
 // ============================================================
 const CAP_COLUMNS = ['status', 'repeat_type', 'repeat_until', 'series_id', 'category', 'completed_at', 'due_date'];
 const CAP_TABLES = ['subtasks', 'pomodoro_sessions', 'task_events', 'categories', 'albums', 'photos'];
+// v9 数据隔离：这些业务表都应带 owner_id
+const CAP_OWNER_TABLES = ['tasks', 'subtasks', 'categories', 'task_events', 'pomodoro_sessions', 'albums', 'photos', 'body_measurements'];
 
 let capCache = { at: 0, data: null };
 
@@ -159,6 +244,7 @@ async function detectCapabilities(force = false) {
 
   const columns = {};
   const tables = {};
+  const owner = {};
 
   await Promise.all(CAP_COLUMNS.map(async (col) => {
     const { error } = await supabase.from('tasks').select(col).limit(1);
@@ -170,7 +256,16 @@ async function detectCapabilities(force = false) {
     tables[tbl] = !error;
   }));
 
-  const data = { columns, tables, v3: columns.status && tables.subtasks && tables.task_events };
+  await Promise.all(CAP_OWNER_TABLES.map(async (tbl) => {
+    const { error } = await supabase.from(tbl).select('owner_id').limit(1);
+    owner[tbl] = !error;
+  }));
+
+  // 核心表都带 owner_id 才启用隔离；否则视为未迁移，整体降级为共享行为
+  const ownerReady = ['tasks', 'subtasks', 'categories', 'task_events', 'pomodoro_sessions', 'albums', 'photos']
+    .every((t) => owner[t]);
+
+  const data = { columns, tables, owner, ownerReady, v3: columns.status && tables.subtasks && tables.task_events };
   capCache = { at: Date.now(), data };
   return data;
 }
@@ -278,7 +373,8 @@ function normalizeTask(row, subMap) {
     series_id: row.series_id || null,
     subtask_total: total,
     subtask_done: done,
-    progress: total ? Math.round((done / total) * 100) : (completed ? 100 : 0)
+    progress: total ? Math.round((done / total) * 100) : (completed ? 100 : 0),
+    owner_id: row.owner_id || null
   };
 }
 
@@ -299,10 +395,12 @@ async function subtaskProgressMap(taskIds, caps) {
   return map;
 }
 
-async function logEvent(taskId, type) {
+async function logEvent(taskId, type, ownerId) {
   const caps = await detectCapabilities();
   if (!caps.tables.task_events) return;
-  await supabase.from('task_events').insert([{ task_id: taskId, type }]);
+  const row = { task_id: taskId, type };
+  if (hasOwnerColumn(caps, 'task_events') && ownerId) row.owner_id = ownerId;
+  await supabase.from('task_events').insert([row]);
 }
 
 // ============================================================
@@ -313,6 +411,7 @@ async function logEvent(taskId, type) {
 app.get('/api/tasks', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   await detectDoneColumn();
+  const ctx = await ownerScope(req);
 
   const { status, category, priority, q } = req.query;
   const from = isDate(req.query.from) ? req.query.from : null;
@@ -320,6 +419,7 @@ app.get('/api/tasks', wrap(async (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 1000, 2000);
 
   let query = supabase.from('tasks').select('*').order('created_at', { ascending: false }).limit(limit);
+  query = scopeQuery(query, ctx, caps, 'tasks');
 
   if (status && STATUSES.includes(status) && caps.columns.status) {
     query = query.eq('status', status);
@@ -359,6 +459,7 @@ app.get('/api/tasks', wrap(async (req, res) => {
 app.post('/api/tasks', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   const doneCol = await detectDoneColumn();
+  const ctx = await ownerScope(req);
 
   const body = req.body || {};
   const title = cleanText(body.title, 200);
@@ -386,6 +487,7 @@ app.post('/api/tasks', wrap(async (req, res) => {
     row.series_id = caps.columns.series_id ? crypto.randomUUID() : undefined;
   }
   if (caps.columns.completed_at && status === 'done') row.completed_at = new Date().toISOString();
+  withOwner(row, ctx, caps, 'tasks');
 
   // 去掉数据库不支持的字段，避免整条插入失败
   Object.keys(row).forEach((k) => { if (row[k] === undefined) delete row[k]; });
@@ -394,7 +496,7 @@ app.post('/api/tasks', wrap(async (req, res) => {
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
 
   const created = data[0];
-  await logEvent(created.id, 'created');
+  await logEvent(created.id, 'created', created.owner_id);
   res.json({ success: true, data: normalizeTask(created) });
 }));
 
@@ -408,12 +510,14 @@ app.post('/api/tasks', wrap(async (req, res) => {
 app.patch('/api/tasks/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   const doneCol = await detectDoneColumn();
+  const ctx = await ownerScope(req);
   const id = req.params.id;
   const body = req.body || {};
 
   // 先读旧值，用于判断完成状态是否发生了变化、以及重复任务的下次日期
-  const { data: oldRows, error: readErr } = await supabase
-    .from('tasks').select('*').eq('id', id).limit(1);
+  let readQ = supabase.from('tasks').select('*').eq('id', id);
+  readQ = scopeQuery(readQ, ctx, caps, 'tasks');
+  const { data: oldRows, error: readErr } = await readQ.limit(1);
   if (readErr) return fail(res, 500, 'DB_ERROR', readErr.message);
   if (!oldRows || !oldRows.length) return fail(res, 404, 'NOT_FOUND', '任务不存在');
 
@@ -472,17 +576,20 @@ app.patch('/api/tasks/:id', wrap(async (req, res) => {
 
   if (!Object.keys(patch).length) return fail(res, 400, 'EMPTY_PATCH', '没有需要修改的字段');
 
-  const { data, error } = await supabase.from('tasks').update(patch).eq('id', id).select();
+  let updQ = supabase.from('tasks').update(patch).eq('id', id);
+  updQ = scopeQuery(updQ, ctx, caps, 'tasks');
+  const { data, error } = await updQ.select();
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '任务不存在');
 
   const updated = data[0];
 
   // 记录状态变化事件（热力图数据源）
   if (isNowDone && !wasDone) {
-    await logEvent(updated.id, 'completed');
+    await logEvent(updated.id, 'completed', updated.owner_id);
     await maybeSpawnRepeat(updated, caps, doneCol);
   } else if (!isNowDone && wasDone) {
-    await logEvent(updated.id, 'reopened');
+    await logEvent(updated.id, 'reopened', updated.owner_id);
   }
 
   const subMap = await subtaskProgressMap([updated.id], caps);
@@ -503,12 +610,13 @@ async function maybeSpawnRepeat(task, caps, doneCol) {
 
   // 同一系列同一天只生成一次，防止重复点击造成堆积
   if (caps.columns.series_id && task.series_id) {
-    const { data: exist } = await supabase
+    let existQ = supabase
       .from('tasks')
       .select('id')
       .eq('series_id', task.series_id)
-      .eq('due_date', next)
-      .limit(1);
+      .eq('due_date', next);
+    if (hasOwnerColumn(caps, 'tasks') && task.owner_id) existQ = existQ.eq('owner_id', task.owner_id);
+    const { data: exist } = await existQ.limit(1);
     if (exist && exist.length) return;
   }
 
@@ -523,31 +631,44 @@ async function maybeSpawnRepeat(task, caps, doneCol) {
   if (caps.columns.repeat_type) row.repeat_type = type;
   if (caps.columns.repeat_until) row.repeat_until = task.repeat_until || null;
   if (caps.columns.series_id) row.series_id = task.series_id || crypto.randomUUID();
+  if (hasOwnerColumn(caps, 'tasks') && task.owner_id) row.owner_id = task.owner_id;
 
   const { data, error } = await supabase.from('tasks').insert([row]).select();
-  if (!error && data && data[0]) await logEvent(data[0].id, 'created');
+  if (!error && data && data[0]) await logEvent(data[0].id, 'created', data[0].owner_id);
 }
 
 // ============================================================
 // 删除任务
 // ============================================================
 app.delete('/api/tasks/:id', wrap(async (req, res) => {
-  const { error } = await supabase.from('tasks').delete().eq('id', req.params.id);
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
+  let q = supabase.from('tasks').delete().eq('id', req.params.id);
+  q = scopeQuery(q, ctx, caps, 'tasks');
+  const { data, error } = await q.select('id');
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '任务不存在');
   res.json({ success: true });
 }));
 
 // ============================================================
-// 子任务
+// 子任务（归属随父任务；越权访问按「不存在」处理）
 // ============================================================
 app.get('/api/tasks/:id/subtasks', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.subtasks) return fail(res, 503, 'NO_SUBTASKS_TABLE', '数据库尚未执行 V3 迁移（缺少 subtasks 表）');
+  const ctx = await ownerScope(req);
 
-  const { data, error } = await supabase
+  const found = await findScopedTask(req.params.id, ctx, caps);
+  if (found.error) return fail(res, 500, 'DB_ERROR', found.error.message);
+  if (!found.task) return fail(res, 404, 'NOT_FOUND', '任务不存在');
+
+  let q = supabase
     .from('subtasks')
     .select('*')
-    .eq('task_id', req.params.id)
+    .eq('task_id', req.params.id);
+  q = scopeQuery(q, ctx, caps, 'subtasks');
+  const { data, error } = await q
     .order('sort_order', { ascending: true })
     .order('id', { ascending: true });
 
@@ -558,18 +679,28 @@ app.get('/api/tasks/:id/subtasks', wrap(async (req, res) => {
 app.post('/api/tasks/:id/subtasks', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.subtasks) return fail(res, 503, 'NO_SUBTASKS_TABLE', '数据库尚未执行 V3 迁移（缺少 subtasks 表）');
+  const ctx = await ownerScope(req);
+
+  const found = await findScopedTask(req.params.id, ctx, caps);
+  if (found.error) return fail(res, 500, 'DB_ERROR', found.error.message);
+  if (!found.task) return fail(res, 404, 'NOT_FOUND', '任务不存在');
 
   const title = cleanText((req.body || {}).title, 120);
   if (!title) return fail(res, 400, 'INVALID_TITLE', '子任务内容不能为空');
 
-  const { data: exist } = await supabase
-    .from('subtasks').select('sort_order').eq('task_id', req.params.id)
+  let maxQ = supabase
+    .from('subtasks').select('sort_order').eq('task_id', req.params.id);
+  maxQ = scopeQuery(maxQ, ctx, caps, 'subtasks');
+  const { data: exist } = await maxQ
     .order('sort_order', { ascending: false }).limit(1);
   const nextOrder = exist && exist.length ? Number(exist[0].sort_order) + 1 : 0;
 
+  const row = { task_id: req.params.id, title, sort_order: nextOrder };
+  withOwner(row, ctx, caps, 'subtasks', found.task.owner_id);
+
   const { data, error } = await supabase
     .from('subtasks')
-    .insert([{ task_id: req.params.id, title, sort_order: nextOrder }])
+    .insert([row])
     .select();
 
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
@@ -579,6 +710,7 @@ app.post('/api/tasks/:id/subtasks', wrap(async (req, res) => {
 app.patch('/api/subtasks/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.subtasks) return fail(res, 503, 'NO_SUBTASKS_TABLE', '数据库尚未执行 V3 迁移（缺少 subtasks 表）');
+  const ctx = await ownerScope(req);
 
   const body = req.body || {};
   const patch = {};
@@ -590,7 +722,9 @@ app.patch('/api/subtasks/:id', wrap(async (req, res) => {
   if (body.done !== undefined) patch.done = !!body.done;
   if (!Object.keys(patch).length) return fail(res, 400, 'EMPTY_PATCH', '没有需要修改的字段');
 
-  const { data, error } = await supabase.from('subtasks').update(patch).eq('id', req.params.id).select();
+  let q = supabase.from('subtasks').update(patch).eq('id', req.params.id);
+  q = scopeQuery(q, ctx, caps, 'subtasks');
+  const { data, error } = await q.select();
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
   if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '子任务不存在');
   res.json({ success: true, data: data[0] });
@@ -599,9 +733,13 @@ app.patch('/api/subtasks/:id', wrap(async (req, res) => {
 app.delete('/api/subtasks/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.subtasks) return fail(res, 503, 'NO_SUBTASKS_TABLE', '数据库尚未执行 V3 迁移（缺少 subtasks 表）');
+  const ctx = await ownerScope(req);
 
-  const { error } = await supabase.from('subtasks').delete().eq('id', req.params.id);
+  let q = supabase.from('subtasks').delete().eq('id', req.params.id);
+  q = scopeQuery(q, ctx, caps, 'subtasks');
+  const { data, error } = await q.select('id');
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
+  if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '子任务不存在');
   res.json({ success: true });
 }));
 
@@ -617,30 +755,44 @@ const DEFAULT_CATEGORIES = [
 
 app.get('/api/categories', wrap(async (req, res) => {
   const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
   if (!caps.tables.categories) {
     return res.json({ success: true, data: DEFAULT_CATEGORIES, fallback: true });
   }
-  const { data, error } = await supabase
+  let q = supabase
     .from('categories').select('*').order('sort_order', { ascending: true }).order('id', { ascending: true });
+  q = scopeQuery(q, ctx, caps, 'categories');
+  const { data, error } = await q;
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
-  res.json({ success: true, data: data && data.length ? data : DEFAULT_CATEGORIES, fallback: !data || !data.length });
+
+  let list = data || [];
+  if (ctx.scope === 'all' && list.length) {
+    // 管理员查看全部时，不同用户可能有同名分类：按名称去重，只展示一份
+    const seen = new Set();
+    list = list.filter((c) => (seen.has(c.name) ? false : (seen.add(c.name), true)));
+  }
+  res.json({ success: true, data: list.length ? list : DEFAULT_CATEGORIES, fallback: !list.length });
 }));
 
 app.post('/api/categories', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.categories) return fail(res, 503, 'NO_CATEGORIES_TABLE', '数据库尚未执行 V3 迁移（缺少 categories 表）');
+  const ctx = await ownerScope(req);
 
   const name = cleanText((req.body || {}).name, 12);
   if (!name) return fail(res, 400, 'INVALID_NAME', '分类名称不能为空（最多 12 字）');
   const color = /^#[0-9a-fA-F]{6}$/.test((req.body || {}).color) ? req.body.color : '#6366f1';
 
-  const { data: exist } = await supabase.from('categories').select('sort_order')
+  let maxQ = supabase.from('categories').select('sort_order');
+  maxQ = scopeQuery(maxQ, ctx, caps, 'categories');
+  const { data: exist } = await maxQ
     .order('sort_order', { ascending: false }).limit(1);
   const nextOrder = exist && exist.length ? Number(exist[0].sort_order) + 1 : 1;
 
-  const { data, error } = await supabase.from('categories').insert([{ name, color, sort_order: nextOrder }]).select();
+  const row = withOwner({ name, color, sort_order: nextOrder }, ctx, caps, 'categories');
+  const { data, error } = await supabase.from('categories').insert([row]).select();
   if (error) {
-    if (String(error.message).includes('duplicate')) return fail(res, 409, 'DUPLICATE', '该分类已存在');
+    if (/duplicate|unique/i.test(String(error.message))) return fail(res, 409, 'DUPLICATE', '该分类已存在');
     return fail(res, 500, 'DB_ERROR', error.message);
   }
   res.json({ success: true, data: data[0] });
@@ -649,6 +801,7 @@ app.post('/api/categories', wrap(async (req, res) => {
 app.patch('/api/categories/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.categories) return fail(res, 503, 'NO_CATEGORIES_TABLE', '数据库尚未执行 V3 迁移');
+  const ctx = await ownerScope(req);
 
   const body = req.body || {};
   const patch = {};
@@ -660,15 +813,22 @@ app.patch('/api/categories/:id', wrap(async (req, res) => {
   if (body.color !== undefined && /^#[0-9a-fA-F]{6}$/.test(body.color)) patch.color = body.color;
   if (!Object.keys(patch).length) return fail(res, 400, 'EMPTY_PATCH', '没有需要修改的字段');
 
-  // 改名时同步任务上的分类名称，避免任务变成"未分类"
-  const { data: before } = await supabase.from('categories').select('name').eq('id', req.params.id).limit(1);
+  // 只能改自己范围内的分类；改名时只同步同一归属人的任务
+  let beforeQ = supabase.from('categories').select('*').eq('id', req.params.id);
+  beforeQ = scopeQuery(beforeQ, ctx, caps, 'categories');
+  const { data: before } = await beforeQ.limit(1);
+  if (!before || !before.length) return fail(res, 404, 'NOT_FOUND', '分类不存在');
 
-  const { data, error } = await supabase.from('categories').update(patch).eq('id', req.params.id).select();
+  let updQ = supabase.from('categories').update(patch).eq('id', req.params.id);
+  updQ = scopeQuery(updQ, ctx, caps, 'categories');
+  const { data, error } = await updQ.select();
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
   if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '分类不存在');
 
-  if (patch.name && before && before.length && before[0].name !== patch.name) {
-    await supabase.from('tasks').update({ category: patch.name }).eq('category', before[0].name);
+  if (patch.name && before[0].name !== patch.name) {
+    let tq = supabase.from('tasks').update({ category: patch.name }).eq('category', before[0].name);
+    tq = scopeToRowOwner(tq, before[0], caps, 'tasks');
+    await tq;
   }
   res.json({ success: true, data: data[0] });
 }));
@@ -677,15 +837,24 @@ app.patch('/api/categories/:id', wrap(async (req, res) => {
 app.delete('/api/categories/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.categories) return fail(res, 503, 'NO_CATEGORIES_TABLE', '数据库尚未执行 V3 迁移');
+  const ctx = await ownerScope(req);
 
-  const { data: before } = await supabase.from('categories').select('name').eq('id', req.params.id).limit(1);
-  const { error } = await supabase.from('categories').delete().eq('id', req.params.id);
+  let beforeQ = supabase.from('categories').select('*').eq('id', req.params.id);
+  beforeQ = scopeQuery(beforeQ, ctx, caps, 'categories');
+  const { data: before } = await beforeQ.limit(1);
+  if (!before || !before.length) return fail(res, 404, 'NOT_FOUND', '分类不存在');
+
+  let delQ = supabase.from('categories').delete().eq('id', req.params.id);
+  delQ = scopeQuery(delQ, ctx, caps, 'categories');
+  const { error } = await delQ;
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
 
   let cleared = 0;
-  if (before && before.length && caps.columns.category) {
-    const { data: affected } = await supabase
-      .from('tasks').update({ category: null }).eq('category', before[0].name).select('id');
+  if (caps.columns.category) {
+    let tq = supabase
+      .from('tasks').update({ category: null }).eq('category', before[0].name);
+    tq = scopeToRowOwner(tq, before[0], caps, 'tasks');
+    const { data: affected } = await tq.select('id');
     cleared = affected ? affected.length : 0;
   }
   res.json({ success: true, clearedTasks: cleared });
@@ -811,14 +980,25 @@ function shapePhoto(row, urlMap) {
   };
 }
 
-async function ensureAlbumRow(name) {
-  const caps = await detectCapabilities();
+async function ensureAlbumRow(name, ownerId, ctx, caps) {
   if (!caps.tables.albums) return null;
-  const { data } = await supabase.from('albums').select('id,album_name').eq('album_name', name).limit(1);
+  const scoped = (q) => {
+    if (ctx.enabled && ownerId && hasOwnerColumn(caps, 'albums')) return q.eq('owner_id', ownerId);
+    return q;
+  };
+  const { data } = await scoped(
+    supabase.from('albums').select('id,album_name').eq('album_name', name)
+  ).limit(1);
   if (data && data.length) return data[0];
-  const { data: ins, error } = await supabase.from('albums').insert([{ album_name: name }]).select();
+
+  const row = { album_name: name };
+  if (ctx.enabled && hasOwnerColumn(caps, 'albums')) row.owner_id = ownerId || ctx.writeOwner;
+
+  const { data: ins, error } = await supabase.from('albums').insert([row]).select();
   if (error) {
-    const again = await supabase.from('albums').select('id,album_name').eq('album_name', name).limit(1);
+    const again = await scoped(
+      supabase.from('albums').select('id,album_name').eq('album_name', name)
+    ).limit(1);
     if (again.data && again.data.length) return again.data[0];
     return null;
   }
@@ -827,12 +1007,15 @@ async function ensureAlbumRow(name) {
 
 app.get('/api/albums', wrap(async (req, res) => {
   const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
   if (!caps.tables.photos) {
     return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库尚未执行相册迁移：请在 Supabase 执行 supabase/migration-v4-album.sql');
   }
 
   // 只取 album_name 一列统计张数，避免把整表（含描述）拉回来
-  const { data: rows, error } = await supabase.from('photos').select('album_name');
+  let pq = supabase.from('photos').select('album_name');
+  pq = scopeQuery(pq, ctx, caps, 'photos');
+  const { data: rows, error } = await pq;
   if (error) { logAlbumErr('albums.count', error); return failDb(res, '相册列表读取失败，请稍后重试'); }
 
   const counts = new Map();
@@ -843,7 +1026,9 @@ app.get('/api/albums', wrap(async (req, res) => {
 
   let albums = [];
   if (caps.tables.albums) {
-    const { data, error: e2 } = await supabase.from('albums').select('*').order('created_at', { ascending: true });
+    let aq = supabase.from('albums').select('*').order('created_at', { ascending: true });
+    aq = scopeQuery(aq, ctx, caps, 'albums');
+    const { data, error: e2 } = await aq;
     if (e2) { logAlbumErr('albums.list', e2); return failDb(res, '相册列表读取失败，请稍后重试'); }
     albums = (data || []).map((a) => ({
       id: a.id, name: a.album_name, count: counts.get(a.album_name) || 0, createdAt: a.created_at, virtual: false
@@ -854,6 +1039,21 @@ app.get('/api/albums', wrap(async (req, res) => {
     });
   } else {
     albums = Array.from(counts.entries()).map(([name, count]) => ({ id: null, name, count, createdAt: null, virtual: true }));
+  }
+
+  if (ctx.scope === 'all') {
+    // 管理员查看「全部用户」时，不同用户可能有同名相册：按名称合并展示一张，张数用合计。
+    // 要单独管理某个用户的相册，在顶栏「数据范围」切换到具体用户即可。
+    const merged = new Map();
+    albums.forEach((a) => {
+      const cur = merged.get(a.name);
+      if (!cur) {
+        merged.set(a.name, { id: null, name: a.name, count: counts.get(a.name) || 0, createdAt: a.createdAt, virtual: true });
+      } else if (a.createdAt && (!cur.createdAt || a.createdAt < cur.createdAt)) {
+        cur.createdAt = a.createdAt;
+      }
+    });
+    albums = Array.from(merged.values());
   }
 
   res.json({
@@ -872,11 +1072,13 @@ app.post('/api/albums', wrap(async (req, res) => {
   if (!caps.tables.albums) {
     return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库缺少 albums 表：请执行 supabase/migration-v4-album.sql');
   }
+  const ctx = await ownerScope(req);
   const name = cleanText((req.body || {}).album_name, 24);
   if (!name) return fail(res, 400, 'INVALID_ALBUM', '相册名称不能为空（最多 24 字）');
   if (/[\\/:*?"<>|]/.test(name)) return fail(res, 400, 'INVALID_ALBUM', '相册名称不能包含 \\ / : * ? " < > |');
 
-  const { data, error } = await supabase.from('albums').insert([{ album_name: name }]).select();
+  const row = withOwner({ album_name: name }, ctx, caps, 'albums');
+  const { data, error } = await supabase.from('albums').insert([row]).select();
   if (error) {
     if (/duplicate|unique|already exists/i.test(String(error.message))) {
       return fail(res, 409, 'DUPLICATE_ALBUM', '同名相册已存在');
@@ -893,24 +1095,32 @@ app.delete('/api/albums/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.albums) return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库缺少 albums 表');
   if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '相册不存在');
+  const ctx = await ownerScope(req);
 
-  const { data: before, error: readErr } = await supabase.from('albums').select('album_name').eq('id', req.params.id).limit(1);
+  let readQ = supabase.from('albums').select('*').eq('id', req.params.id);
+  readQ = scopeQuery(readQ, ctx, caps, 'albums');
+  const { data: before, error: readErr } = await readQ.limit(1);
   if (readErr) { logAlbumErr('albums.delete.read', readErr); return failDb(res, '删除相册失败，请稍后重试'); }
   if (!before || !before.length) return fail(res, 404, 'NOT_FOUND', '相册不存在');
-  const name = before[0].album_name;
+  const album = before[0];
+  const name = album.album_name;
 
-  // 先把照片迁到「未分类」，迁移失败就中止：绝不能在照片没迁走时把相册行删掉，
+  // 先把（同一归属人的）照片迁到「未分类」，迁移失败就中止：绝不能在照片没迁走时把相册行删掉，
   // 否则会留下 album_id 已空、album_name 仍指向旧册的「幽灵分类」。
   let moved = 0;
   if (caps.tables.photos) {
-    const { data: affected, error: moveErr } = await supabase.from('photos')
+    let mq = supabase.from('photos')
       .update({ album_name: ALBUM_NONE, album_id: null })
-      .eq('album_name', name).select('id');
+      .eq('album_name', name);
+    mq = scopeToRowOwner(mq, album, caps, 'photos');
+    const { data: affected, error: moveErr } = await mq.select('id');
     if (moveErr) { logAlbumErr('albums.delete.move', moveErr); return failDb(res, '相册内照片迁移失败，已取消删除'); }
     moved = affected ? affected.length : 0;
   }
 
-  const { error } = await supabase.from('albums').delete().eq('id', req.params.id);
+  let delQ = supabase.from('albums').delete().eq('id', req.params.id);
+  delQ = scopeQuery(delQ, ctx, caps, 'albums');
+  const { error } = await delQ;
   if (error) { logAlbumErr('albums.delete', error); return failDb(res, '删除相册失败，请稍后重试'); }
   res.json({ success: true, movedPhotos: moved, targetAlbum: ALBUM_NONE });
 }));
@@ -920,11 +1130,13 @@ app.get('/api/photos', wrap(async (req, res) => {
   if (!caps.tables.photos) {
     return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库尚未执行相册迁移：请在 Supabase 执行 supabase/migration-v4-album.sql');
   }
+  const ctx = await ownerScope(req);
   const album = typeof req.query.album === 'string' ? cleanText(req.query.album, 24) : '';
   const asc = String(req.query.sort || 'desc') === 'asc';
   const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 300));
 
   let q = supabase.from('photos').select('*').order('created_at', { ascending: asc }).limit(limit);
+  q = scopeQuery(q, ctx, caps, 'photos');
   if (album && album !== '全部') q = q.eq('album_name', album);
 
   const { data, error } = await q;
@@ -949,6 +1161,7 @@ app.post('/api/photos', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES +
   if (!caps.tables.photos) {
     return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库尚未执行相册迁移：请在 Supabase 执行 supabase/migration-v4-album.sql');
   }
+  const ctx = await ownerScope(req);
 
   const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
   const extByCt = PHOTO_CT_TO_EXT[ct];
@@ -996,8 +1209,8 @@ app.post('/api/photos', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES +
     return failStorage(res, '图片上传失败，请稍后重试');
   }
 
-  const albumRow = await ensureAlbumRow(albumName);
-  const row = {
+  const albumRow = await ensureAlbumRow(albumName, ctx.writeOwner, ctx, caps);
+  const row = withOwner({
     album_id: albumRow ? albumRow.id : null,
     album_name: albumName,
     photo_name: photoName,
@@ -1005,7 +1218,7 @@ app.post('/api/photos', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES +
     photo_size: buf.length,
     photo_type: PHOTO_EXT_TO_CT[sniffed],
     description: desc || null
-  };
+  }, ctx, caps, 'photos');
 
   const { data, error } = await supabase.from('photos').insert([row]).select();
   if (error) {
@@ -1023,8 +1236,12 @@ app.post('/api/photos', express.raw({ type: () => true, limit: ALBUM_MAX_BYTES +
 app.post('/api/photos/sign', wrap(async (req, res) => {
   const ids = Array.isArray((req.body || {}).ids) ? req.body.ids.slice(0, 100) : [];
   if (!ids.length) return fail(res, 400, 'EMPTY_IDS', '没有需要刷新地址的照片');
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
-  const { data, error } = await supabase.from('photos').select('id,photo_path').in('id', ids);
+  let q = supabase.from('photos').select('id,photo_path').in('id', ids);
+  q = scopeQuery(q, ctx, caps, 'photos');
+  const { data, error } = await q;
   if (error) { logAlbumErr('photos.sign', error); return failDb(res, '刷新预览地址失败，请稍后重试'); }
 
   const urlMap = await signPhotoPaths((data || []).map((r) => r.photo_path));
@@ -1038,8 +1255,11 @@ app.post('/api/photos/sign', wrap(async (req, res) => {
 app.patch('/api/photos/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.photos) return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库尚未执行相册迁移');
+  const ctx = await ownerScope(req);
 
   const body = req.body || {};
+  if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '照片不存在');
+
   const patch = {};
   if (body.photo_name !== undefined) {
     const n = safePhotoName(body.photo_name, '');
@@ -1047,16 +1267,28 @@ app.patch('/api/photos/:id', wrap(async (req, res) => {
     patch.photo_name = n;
   }
   if (body.description !== undefined) patch.description = cleanText(body.description, 200) || null;
+  if (!Object.keys(patch).length && body.album_name === undefined) {
+    return fail(res, 400, 'EMPTY_PATCH', '没有需要修改的字段');
+  }
+
+  // 先读旧记录并校验归属（别人的照片按「不存在」处理）
+  let readQ = supabase.from('photos').select('*').eq('id', req.params.id);
+  readQ = scopeQuery(readQ, ctx, caps, 'photos');
+  const { data: current, error: readErr } = await readQ.limit(1);
+  if (readErr) { logAlbumErr('photos.patch.read', readErr); return failDb(res, '保存照片信息失败，请稍后重试'); }
+  if (!current || !current.length) return fail(res, 404, 'NOT_FOUND', '照片不存在');
+
   if (body.album_name !== undefined) {
     const a = stripAlbumName(body.album_name, 24) || ALBUM_NONE;
     patch.album_name = a;
-    const albumRow = await ensureAlbumRow(a);
+    const albumRow = await ensureAlbumRow(a, current[0].owner_id || ctx.writeOwner, ctx, caps);
     patch.album_id = albumRow ? albumRow.id : null;
   }
   if (!Object.keys(patch).length) return fail(res, 400, 'EMPTY_PATCH', '没有需要修改的字段');
-  if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '照片不存在');
 
-  const { data, error } = await supabase.from('photos').update(patch).eq('id', req.params.id).select();
+  let updQ = supabase.from('photos').update(patch).eq('id', req.params.id);
+  updQ = scopeQuery(updQ, ctx, caps, 'photos');
+  const { data, error } = await updQ.select();
   if (error) { logAlbumErr('photos.patch', error); return failDb(res, '保存照片信息失败，请稍后重试'); }
   if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '照片不存在');
 
@@ -1067,9 +1299,12 @@ app.patch('/api/photos/:id', wrap(async (req, res) => {
 app.delete('/api/photos/:id', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.photos) return fail(res, 503, 'NO_ALBUM_MIGRATION', '数据库尚未执行相册迁移');
+  const ctx = await ownerScope(req);
 
   if (!isUuid(req.params.id)) return fail(res, 404, 'NOT_FOUND', '照片不存在');
-  const { data, error } = await supabase.from('photos').select('id,photo_path').eq('id', req.params.id).limit(1);
+  let readQ = supabase.from('photos').select('id,photo_path').eq('id', req.params.id);
+  readQ = scopeQuery(readQ, ctx, caps, 'photos');
+  const { data, error } = await readQ.limit(1);
   if (error) { logAlbumErr('photos.delete.read', error); return failDb(res, '删除照片失败，请稍后重试'); }
   if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '照片不存在');
 
@@ -1088,7 +1323,9 @@ app.delete('/api/photos/:id', wrap(async (req, res) => {
     storageError = '存储对象删除失败（详情见服务端日志）';
   }
 
-  const { error: delErr } = await supabase.from('photos').delete().eq('id', req.params.id);
+  let delQ = supabase.from('photos').delete().eq('id', req.params.id);
+  delQ = scopeQuery(delQ, ctx, caps, 'photos');
+  const { error: delErr } = await delQ;
   if (delErr) { logAlbumErr('photos.delete', delErr); return failDb(res, '删除照片失败，请稍后重试'); }
 
   res.json({ success: true, storageDeleted, storageError });
@@ -1104,15 +1341,26 @@ app.post('/api/pomodoro', wrap(async (req, res) => {
   if (!caps.tables.pomodoro_sessions) {
     return fail(res, 503, 'NO_POMODORO_TABLE', '数据库尚未执行 V3 迁移（缺少 pomodoro_sessions 表）');
   }
+  const ctx = await ownerScope(req);
 
   const body = req.body || {};
   const mode = ['focus', 'short', 'long'].includes(body.type || body.mode) ? (body.type || body.mode) : 'focus';
   const duration = Math.min(Math.max(Number(body.duration) || 25, 1), 180);
-  const taskId = body.taskId ? Number(body.taskId) : null;
+  let taskId = body.taskId ? Number(body.taskId) : null;
 
+  // 关联的任务也必须在当前数据范围内，不能把别人的任务挂到自己的专注记录上
+  if (taskId) {
+    const found = await findScopedTask(taskId, ctx, caps);
+    if (found.error) return fail(res, 500, 'DB_ERROR', found.error.message);
+    if (!found.task) return fail(res, 404, 'NOT_FOUND', '任务不存在');
+  } else {
+    taskId = null;
+  }
+
+  const row = withOwner({ mode, duration_min: duration, task_id: taskId }, ctx, caps, 'pomodoro_sessions');
   const { data, error } = await supabase
     .from('pomodoro_sessions')
-    .insert([{ mode, duration_min: duration, task_id: taskId }])
+    .insert([row])
     .select();
 
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
@@ -1124,16 +1372,19 @@ app.get('/api/pomodoro/stats', wrap(async (req, res) => {
   if (!caps.tables.pomodoro_sessions) {
     return res.json({ success: true, data: { today: 0, total: 0, minutesToday: 0, minutesTotal: 0, daily: [] }, degraded: true });
   }
+  const ctx = await ownerScope(req);
 
   const days = Math.min(Math.max(Number(req.query.days) || 30, 1), 365);
   const since = new Date();
   since.setDate(since.getDate() - days);
   since.setHours(0, 0, 0, 0);
 
-  const { data, error } = await supabase
+  let q = supabase
     .from('pomodoro_sessions')
     .select('mode, duration_min, finished_at')
     .gte('finished_at', since.toISOString());
+  q = scopeQuery(q, ctx, caps, 'pomodoro_sessions');
+  const { data, error } = await q;
 
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
 
@@ -1166,6 +1417,7 @@ app.get('/api/pomodoro/stats', wrap(async (req, res) => {
 // 年度热力图（类似 GitHub 贡献图）
 app.get('/api/stats/heatmap', wrap(async (req, res) => {
   const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
   const year = Number(req.query.year) || Number(todayStr().slice(0, 4));
   // 年度边界按用户时区计算，避免跨年日归属错位
   const start = new Date(`${year}-01-01T00:00:00${tzSuffix()}`).toISOString();
@@ -1174,12 +1426,14 @@ app.get('/api/stats/heatmap', wrap(async (req, res) => {
   const days = {};
 
   if (caps.tables.task_events) {
-    const { data, error } = await supabase
+    let eq = supabase
       .from('task_events')
       .select('created_at, type')
       .eq('type', 'completed')
       .gte('created_at', start)
       .lt('created_at', end);
+    eq = scopeQuery(eq, ctx, caps, 'task_events');
+    const { data, error } = await eq;
     if (error) return fail(res, 500, 'DB_ERROR', error.message);
     (data || []).forEach((r) => {
       const k = dayKeyOf(r.created_at);
@@ -1187,9 +1441,11 @@ app.get('/api/stats/heatmap', wrap(async (req, res) => {
     });
   } else if (caps.columns.completed_at) {
     // 未迁移时降级：用 tasks.completed_at 统计
-    const { data, error } = await supabase
+    let tq = supabase
       .from('tasks').select('completed_at').not('completed_at', 'is', null)
       .gte('completed_at', start).lt('completed_at', end);
+    tq = scopeQuery(tq, ctx, caps, 'tasks');
+    const { data, error } = await tq;
     if (error) return fail(res, 500, 'DB_ERROR', error.message);
     (data || []).forEach((r) => {
       const k = dayKeyOf(r.completed_at);
@@ -1223,8 +1479,11 @@ app.get('/api/stats/heatmap', wrap(async (req, res) => {
 app.get('/api/stats/overview', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   const doneCol = await detectDoneColumn();
+  const ctx = await ownerScope(req);
 
-  const { data, error } = await supabase.from('tasks').select('*');
+  let tq = supabase.from('tasks').select('*');
+  tq = scopeQuery(tq, ctx, caps, 'tasks');
+  const { data, error } = await tq;
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
 
   const rows = data || [];
@@ -1272,19 +1531,26 @@ app.get('/api/stats/overview', wrap(async (req, res) => {
 // ============================================================
 app.get('/api/export', wrap(async (req, res) => {
   const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
   const format = String(req.query.format || 'json').toLowerCase();
 
-  const { data: tasks, error } = await supabase.from('tasks').select('*').order('created_at', { ascending: true });
+  let tq = supabase.from('tasks').select('*').order('created_at', { ascending: true });
+  tq = scopeQuery(tq, ctx, caps, 'tasks');
+  const { data: tasks, error } = await tq;
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
 
   let subtasks = [];
   if (caps.tables.subtasks) {
-    const { data } = await supabase.from('subtasks').select('*');
+    let sq = supabase.from('subtasks').select('*');
+    sq = scopeQuery(sq, ctx, caps, 'subtasks');
+    const { data } = await sq;
     subtasks = data || [];
   }
   let categories = DEFAULT_CATEGORIES;
   if (caps.tables.categories) {
-    const { data } = await supabase.from('categories').select('*');
+    let cq = supabase.from('categories').select('*');
+    cq = scopeQuery(cq, ctx, caps, 'categories');
+    const { data } = await cq;
     if (data && data.length) categories = data;
   }
 
@@ -1331,13 +1597,16 @@ app.get('/api/export', wrap(async (req, res) => {
 app.post('/api/import', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   const doneCol = await detectDoneColumn();
+  const ctx = await ownerScope(req);
   const body = req.body || {};
 
   const list = Array.isArray(body.tasks) ? body.tasks : null;
   if (!list) return fail(res, 400, 'INVALID_BODY', '请求体需要包含 tasks 数组');
   if (list.length > 5000) return fail(res, 400, 'TOO_MANY', '一次最多导入 5000 条');
 
-  const { data: exist, error: readErr } = await supabase.from('tasks').select('title, due_date');
+  let existQ = supabase.from('tasks').select('title, due_date');
+  existQ = scopeQuery(existQ, ctx, caps, 'tasks');
+  const { data: exist, error: readErr } = await existQ;
   if (readErr) return fail(res, 500, 'DB_ERROR', readErr.message);
   const seen = new Set((exist || []).map((r) => `${r.title}|${r.due_date || ''}`));
 
@@ -1363,6 +1632,7 @@ app.post('/api/import', wrap(async (req, res) => {
     if (caps.columns.status) row.status = done ? 'done' : (STATUSES.includes(item.status) ? item.status : 'todo');
     if (caps.columns.completed_at && done) row.completed_at = item.completed_at || new Date().toISOString();
     if (caps.columns.repeat_type) row.repeat_type = REPEATS.includes(item.repeat_type) ? item.repeat_type : 'none';
+    withOwner(row, ctx, caps, 'tasks');
 
     const { error } = await supabase.from('tasks').insert([row]);
     if (error) failed.push({ title, message: error.message });
@@ -1400,8 +1670,12 @@ app.post('/api/ai/chat', wrap(async (req, res) => {
   const message = cleanText((req.body || {}).message, 1000);
   if (!message) return fail(res, 400, 'INVALID_MESSAGE', '请输入内容');
 
-  // 附带当前任务摘要，让回答更贴合实际
-  const { data: rows } = await supabase.from('tasks').select('*').limit(200);
+  // 附带当前任务摘要，让回答更贴合实际（只取当前数据范围内的任务）
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
+  let summaryQ = supabase.from('tasks').select('*').limit(200);
+  summaryQ = scopeQuery(summaryQ, ctx, caps, 'tasks');
+  const { data: rows } = await summaryQ;
   const doneCol = await detectDoneColumn();
   const summary = (rows || []).slice(0, 40).map((r) => {
     const done = r.completed !== undefined ? r.completed : r[doneCol];
@@ -1632,8 +1906,11 @@ app.post('/api/ai/plan', wrap(async (req, res) => {
 // ============================================================
 app.get('/api/meta', wrap(async (req, res) => {
   const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
-  const { data: rows, error } = await supabase.from('tasks').select('*');
+  let tq = supabase.from('tasks').select('*');
+  tq = scopeQuery(tq, ctx, caps, 'tasks');
+  const { data: rows, error } = await tq;
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
 
   const doneCol = await detectDoneColumn();
@@ -1642,8 +1919,14 @@ app.get('/api/meta', wrap(async (req, res) => {
 
   let categories = DEFAULT_CATEGORIES.map((c) => c.name);
   if (caps.tables.categories) {
-    const { data: cats } = await supabase.from('categories').select('name').order('sort_order');
-    if (cats && cats.length) categories = cats.map((c) => c.name);
+    let cq = supabase.from('categories').select('name').order('sort_order');
+    cq = scopeQuery(cq, ctx, caps, 'categories');
+    const { data: cats } = await cq;
+    if (cats && cats.length) {
+      const names = [];
+      cats.forEach((c) => { if (c.name && names.indexOf(c.name) < 0) names.push(c.name); });
+      categories = names;
+    }
   }
 
   res.json({
@@ -1661,8 +1944,10 @@ app.get('/api/meta', wrap(async (req, res) => {
       categories: caps.tables.categories,
       album: caps.tables.photos,
       albumTable: caps.tables.albums,
-      ai: AI_READY
+      ai: AI_READY,
+      ownerIsolation: caps.ownerReady
     },
+    dataScope: { mode: ctx.scope, enabled: ctx.enabled },
     categories,
     counts: {
       total: (rows || []).length,
@@ -1704,7 +1989,8 @@ app.get('/api/health', async (req, res) => {
           taskEvents: caps.tables.task_events,
           categories: caps.tables.categories,
           album: caps.tables.photos,
-          albumTable: caps.tables.albums
+          albumTable: caps.tables.albums,
+          ownerIsolation: caps.ownerReady
         },
         migratedV3: caps.v3,
         // 相册存储：只报桶名与限制，不含任何密钥
@@ -1855,6 +2141,8 @@ function buildBodyRow(body, { partial = false } = {}) {
 // 列表：按测量时间倒序
 app.get('/api/body-measurements', wrap(async (req, res) => {
   if (!(await bodyReady())) return bodyNotReady(res);
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
   const limit = Math.min(Number(req.query.limit) || 500, 2000);
   const from = isDate(req.query.from) ? req.query.from : null;
@@ -1862,6 +2150,7 @@ app.get('/api/body-measurements', wrap(async (req, res) => {
 
   let q = supabase.from('body_measurements').select('*')
     .order('measured_at', { ascending: false }).limit(limit);
+  q = scopeQuery(q, ctx, caps, 'body_measurements');
   if (from) q = q.gte('measured_at', `${from}T00:00:00+08:00`);
   if (to) q = q.lte('measured_at', `${to}T23:59:59+08:00`);
 
@@ -1885,9 +2174,13 @@ app.get('/api/body-measurements', wrap(async (req, res) => {
 // 导出 CSV（全量，按时间升序，便于表格软件画图）
 app.get('/api/body-measurements/export.csv', wrap(async (req, res) => {
   if (!(await bodyReady())) return bodyNotReady(res);
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
-  const { data, error } = await supabase.from('body_measurements')
+  let q = supabase.from('body_measurements')
     .select('*').order('measured_at', { ascending: true });
+  q = scopeQuery(q, ctx, caps, 'body_measurements');
+  const { data, error } = await q;
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
 
   const cols = ['measured_at', 'weight_kg', 'bmi', 'body_fat_percent', 'fat_mass_kg',
@@ -1921,9 +2214,13 @@ app.get('/api/body-measurements/export.csv', wrap(async (req, res) => {
 // 导出 JSON 备份
 app.get('/api/body-measurements/export.json', wrap(async (req, res) => {
   if (!(await bodyReady())) return bodyNotReady(res);
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
-  const { data, error } = await supabase.from('body_measurements')
+  let q = supabase.from('body_measurements')
     .select('*').order('measured_at', { ascending: true });
+  q = scopeQuery(q, ctx, caps, 'body_measurements');
+  const { data, error } = await q;
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
 
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
@@ -1943,6 +2240,8 @@ app.get('/api/body-measurements/export.json', wrap(async (req, res) => {
 // JSON 恢复：按 measured_at 判重，已存在则跳过，绝不覆盖既有记录
 app.post('/api/body-measurements/import', wrap(async (req, res) => {
   if (!(await bodyReady())) return bodyNotReady(res);
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
   const body = req.body || {};
   const list = Array.isArray(body.data) ? body.data
@@ -1950,8 +2249,9 @@ app.post('/api/body-measurements/import', wrap(async (req, res) => {
   if (!list) return fail(res, 400, 'INVALID_BODY', '请求体需要包含 data 数组');
   if (list.length > 2000) return fail(res, 400, 'TOO_MANY', '一次最多导入 2000 条');
 
-  const { data: exist, error: readErr } = await supabase
-    .from('body_measurements').select('measured_at');
+  let existQ = supabase.from('body_measurements').select('measured_at');
+  existQ = scopeQuery(existQ, ctx, caps, 'body_measurements');
+  const { data: exist, error: readErr } = await existQ;
   if (readErr) return fail(res, 500, 'DB_ERROR', readErr.message);
 
   const seen = new Set((exist || []).map((r) => new Date(r.measured_at).toISOString()));
@@ -1966,6 +2266,7 @@ app.post('/api/body-measurements/import', wrap(async (req, res) => {
     if (error) { skipped += 1; skippedRows.push({ index: idx, reason: error }); return; }
     if (seen.has(row.measured_at)) { skipped += 1; skippedRows.push({ index: idx, reason: '该时间点已存在' }); return; }
     seen.add(row.measured_at);
+    withOwner(row, ctx, caps, 'body_measurements');
     toInsert.push(row);
   });
 
@@ -1981,9 +2282,13 @@ app.post('/api/body-measurements/import', wrap(async (req, res) => {
 // 单条详情
 app.get('/api/body-measurements/:id', wrap(async (req, res) => {
   if (!(await bodyReady())) return bodyNotReady(res);
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
-  const { data, error } = await supabase.from('body_measurements')
-    .select('*').eq('id', req.params.id).limit(1);
+  let q = supabase.from('body_measurements')
+    .select('*').eq('id', req.params.id);
+  q = scopeQuery(q, ctx, caps, 'body_measurements');
+  const { data, error } = await q.limit(1);
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
   if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '这条测量记录不存在');
 
@@ -1993,17 +2298,20 @@ app.get('/api/body-measurements/:id', wrap(async (req, res) => {
 // 新增
 app.post('/api/body-measurements', wrap(async (req, res) => {
   if (!(await bodyReady())) return bodyNotReady(res);
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
   const { row, error } = buildBodyRow(req.body || {});
   if (error) return fail(res, 400, 'INVALID_FIELD', error);
 
-  // 防重复提交：同一测点前后 60 秒内、且体重相同的记录视为重复
+  // 防重复提交：同一测点前后 60 秒内、且体重相同的记录视为重复（只和当前数据范围内的记录比较）
   const t = new Date(row.measured_at).getTime();
-  const { data: near, error: dupErr } = await supabase.from('body_measurements')
+  let nearQ = supabase.from('body_measurements')
     .select('id, measured_at, weight_kg')
     .gte('measured_at', new Date(t - 60000).toISOString())
-    .lte('measured_at', new Date(t + 60000).toISOString())
-    .limit(10);
+    .lte('measured_at', new Date(t + 60000).toISOString());
+  nearQ = scopeQuery(nearQ, ctx, caps, 'body_measurements');
+  const { data: near, error: dupErr } = await nearQ.limit(10);
   if (dupErr) return fail(res, 500, 'DB_ERROR', dupErr.message);
 
   const dup = (near || []).find((r) => {
@@ -2016,6 +2324,7 @@ app.post('/api/body-measurements', wrap(async (req, res) => {
     return fail(res, 409, 'DUPLICATE', '这个时间点已经有一条相同体重的记录了，可能是重复提交', { id: dup.id });
   }
 
+  withOwner(row, ctx, caps, 'body_measurements');
   const { data, error: insErr } = await supabase.from('body_measurements')
     .insert([row]).select();
   if (insErr) return fail(res, 500, 'DB_ERROR', insErr.message);
@@ -2026,12 +2335,16 @@ app.post('/api/body-measurements', wrap(async (req, res) => {
 // 修改（只更新传了的字段）
 app.patch('/api/body-measurements/:id', wrap(async (req, res) => {
   if (!(await bodyReady())) return bodyNotReady(res);
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
   const id = req.params.id;
   const body = req.body || {};
 
-  const { data: old, error: readErr } = await supabase.from('body_measurements')
-    .select('*').eq('id', id).limit(1);
+  let readQ = supabase.from('body_measurements')
+    .select('*').eq('id', id);
+  readQ = scopeQuery(readQ, ctx, caps, 'body_measurements');
+  const { data: old, error: readErr } = await readQ.limit(1);
   if (readErr) return fail(res, 500, 'DB_ERROR', readErr.message);
   if (!old || !old.length) return fail(res, 404, 'NOT_FOUND', '这条测量记录不存在');
 
@@ -2041,9 +2354,12 @@ app.patch('/api/body-measurements/:id', wrap(async (req, res) => {
 
   row.updated_at = new Date().toISOString();
 
-  const { data, error: updErr } = await supabase.from('body_measurements')
-    .update(row).eq('id', id).select();
+  let updQ = supabase.from('body_measurements')
+    .update(row).eq('id', id);
+  updQ = scopeQuery(updQ, ctx, caps, 'body_measurements');
+  const { data, error: updErr } = await updQ.select();
   if (updErr) return fail(res, 500, 'DB_ERROR', updErr.message);
+  if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '这条测量记录不存在');
 
   res.json({ success: true, data: (data || [])[0] });
 }));
@@ -2051,9 +2367,13 @@ app.patch('/api/body-measurements/:id', wrap(async (req, res) => {
 // 删除
 app.delete('/api/body-measurements/:id', wrap(async (req, res) => {
   if (!(await bodyReady())) return bodyNotReady(res);
+  const caps = await detectCapabilities();
+  const ctx = await ownerScope(req);
 
-  const { data, error } = await supabase.from('body_measurements')
-    .delete().eq('id', req.params.id).select();
+  let q = supabase.from('body_measurements')
+    .delete().eq('id', req.params.id);
+  q = scopeQuery(q, ctx, caps, 'body_measurements');
+  const { data, error } = await q.select();
   if (error) return fail(res, 500, 'DB_ERROR', error.message);
   if (!data || !data.length) return fail(res, 404, 'NOT_FOUND', '这条测量记录不存在');
 
@@ -2094,6 +2414,11 @@ if (require.main === module) {
       const caps = await detectCapabilities(true);
       console.log('🔗 Supabase 已连接');
       console.log(caps.v3 ? '✅ 检测到 V3 迁移已完成' : '⚠️  尚未执行 V3 迁移（supabase/migration-v3.sql），新功能将自动降级');
+      if (caps.ownerReady) {
+        console.log('🛡️  数据按用户隔离已启用（按登录身份过滤 owner_id）');
+      } else {
+        console.log('⚠️  尚未执行数据归属迁移（supabase/migration-v9-data-ownership.sql），业务数据仍为共享');
+      }
     }
     console.log(AI_READY ? `🤖 AI 已配置：${AI_MODEL}` : 'ℹ️  未配置 AI_API_KEY，AI 助手不可用（其它功能正常）');
   });

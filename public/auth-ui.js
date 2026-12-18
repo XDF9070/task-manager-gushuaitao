@@ -1,14 +1,87 @@
 /* ============================================================
  * 登录态前端配套（由 main.js 注入到首页）
  *   - 顶栏「退出登录」按钮
- *   - 管理员身份显示「访问记录」入口
+ *   - 管理员身份显示「访问记录」「用户管理」入口
+ *   - 管理员「数据范围」选择：我的数据 / 全部用户 / 指定用户
+ *     （普通用户即使改了参数，服务端也只会返回自己的数据）
  *   - 接口返回 401 时自动跳回登录页
+ *   - 切换账号时清理上一账号的本地缓存，避免串数据
  *   - 加载每日文案与页面背景脚本
  * 注意：密码、完整名册和管理密钥均不在前端出现。
  * ============================================================ */
 (function () {
   'use strict';
 
+  var SCOPE_KEY = 'tm_owner_scope';       // '' = 我的数据；'all' = 全部用户；uuid = 指定用户
+  var IDENTITY_KEY = 'tm_last_identity';  // 上一次登录身份（姓名|角色）
+  var CACHE_KEYS = ['tm_cache', 'tm_app_bg', 'tm_fitness_v1', 'tm_fitness_device', 'tm_owner_scope'];
+
+  function storageGet(k) {
+    try { return localStorage.getItem(k) || ''; } catch (_) { return ''; }
+  }
+  function storageSet(k, v) {
+    try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch (_) {}
+  }
+  function clearUserCaches() {
+    CACHE_KEYS.forEach(function (k) {
+      try { localStorage.removeItem(k); } catch (_) {}
+    });
+  }
+
+  function readScope() {
+    var v = storageGet(SCOPE_KEY);
+    if (v === 'all') return 'all';
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) return v;
+    return '';
+  }
+
+  // 只有业务数据接口才附带管理员的数据范围参数
+  function isBusinessUrl(url) {
+    try {
+      var u = new URL(url, location.origin);
+      if (u.origin !== location.origin) return false;
+      var p = u.pathname;
+      if (p === '/api/tasks' || p.indexOf('/api/tasks/') === 0) return true;
+      if (p === '/api/subtasks' || p.indexOf('/api/subtasks/') === 0) return true;
+      if (p === '/api/categories' || p.indexOf('/api/categories/') === 0) return true;
+      if (p === '/api/albums' || p.indexOf('/api/albums/') === 0) return true;
+      if (p === '/api/photos' || p.indexOf('/api/photos/') === 0) return true;
+      if (p === '/api/pomodoro' || p.indexOf('/api/pomodoro/') === 0) return true;
+      if (p.indexOf('/api/stats/') === 0) return true;
+      if (p === '/api/export' || p === '/api/import' || p === '/api/meta') return true;
+      if (p === '/api/ai/chat') return true;
+      if (p === '/api/body-measurements' || p.indexOf('/api/body-measurements/') === 0) return true;
+      return false;
+    } catch (_) { return false; }
+  }
+
+  // ------------------------------------------------------------
+  // fetch 包装：401 回登录页 + 给业务接口带上管理员的 ?owner=
+  // 必须在 app.js 的 init() 之前安装（index.html 中先加载本文件）
+  // ------------------------------------------------------------
+  var rawFetch = window.fetch;
+  if (typeof rawFetch === 'function') {
+    window.fetch = function (input, opts) {
+      var scope = readScope();
+      if (scope && typeof input === 'string' && isBusinessUrl(input)) {
+        try {
+          var u = new URL(input, location.origin);
+          if (!u.searchParams.has('owner')) u.searchParams.set('owner', scope);
+          input = u.pathname + u.search + u.hash;
+        } catch (_) {}
+      }
+      return rawFetch.call(this, input, opts).then(function (res) {
+        if (res && res.status === 401 && location.pathname !== '/login') {
+          window.location.replace('/login');
+        }
+        return res;
+      });
+    };
+  }
+
+  // ------------------------------------------------------------
+  // 退出登录
+  // ------------------------------------------------------------
   function mountLogout() {
     var actions = document.querySelector('.topbar-actions');
     if (!actions || document.getElementById('btnLogout')) return;
@@ -32,7 +105,11 @@
       btn.disabled = true;
       fetch('/api/logout', { method: 'POST', credentials: 'same-origin' })
         .catch(function () { /* 无论如何都回登录页 */ })
-        .then(function () { window.location.replace('/login'); });
+        .then(function () {
+          clearUserCaches();
+          try { localStorage.removeItem(IDENTITY_KEY); } catch (_) {}
+          window.location.replace('/login');
+        });
     });
 
     var avatar = document.getElementById('userAvatar');
@@ -43,6 +120,9 @@
     }
   }
 
+  // ------------------------------------------------------------
+  // 管理员入口与数据范围
+  // ------------------------------------------------------------
   function makeAdminLink(id, href, title, svg) {
     var link = document.createElement('a');
     link.id = id;
@@ -55,11 +135,92 @@
     return link;
   }
 
+  function injectScopeStyle() {
+    if (document.getElementById('ownerScopeStyle')) return;
+    var style = document.createElement('style');
+    style.id = 'ownerScopeStyle';
+    style.textContent =
+      '#ownerScopeWrap{display:inline-flex;align-items:center;min-width:0}' +
+      '#ownerScopeSelect{height:32px;max-width:116px;border:1px solid var(--border-2,#ddddf0);' +
+      'border-radius:9px;background:var(--card,#ffffff);color:var(--text,#1f2136);' +
+      'padding:0 6px;font-size:12px;font-family:inherit;cursor:pointer}' +
+      '@media (max-width:640px){#ownerScopeSelect{max-width:78px;height:30px;padding:0 2px}}';
+    document.head.appendChild(style);
+  }
+
+  function mountScopeSelect(isAdmin) {
+    if (!isAdmin) return;
+    var actions = document.querySelector('.topbar-actions');
+    if (!actions || document.getElementById('ownerScopeSelect')) return;
+    injectScopeStyle();
+
+    var wrap = document.createElement('span');
+    wrap.id = 'ownerScopeWrap';
+    wrap.title = '数据范围：管理员可查看和管理全部用户，或指定某个用户';
+
+    var sel = document.createElement('select');
+    sel.id = 'ownerScopeSelect';
+    sel.setAttribute('aria-label', '数据范围');
+
+    function addOption(value, label) {
+      var o = document.createElement('option');
+      o.value = value;
+      o.textContent = label;
+      sel.appendChild(o);
+    }
+    addOption('', '我的数据');
+    addOption('all', '全部用户');
+
+    var cur = readScope();
+    sel.value = cur;
+
+    sel.addEventListener('change', function () {
+      storageSet(SCOPE_KEY, sel.value);
+      window.location.reload();
+    });
+
+    wrap.appendChild(sel);
+    var anchor = document.getElementById('btnLogout') || document.getElementById('userAvatar');
+    if (anchor && anchor.parentNode === actions) actions.insertBefore(wrap, anchor);
+    else actions.appendChild(wrap);
+
+    // 指定用户选项：管理员读取用户列表后补充
+    fetch('/api/admin/users', { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.success || !j.data || !j.data.items) return;
+        var selfId = j.data.me && j.data.me.id;
+        j.data.items.forEach(function (u) {
+          if (!u || !u.id || u.id === selfId) return;
+          // 只列普通用户即可，其他管理员账号也可作为范围
+          addOption(u.id, u.name + (u.role === 'admin' ? '（管理员）' : ''));
+        });
+        var stored = readScope();
+        if (stored && stored !== 'all' && stored === selfId) {
+          storageSet(SCOPE_KEY, '');
+          sel.value = '';
+          return;
+        }
+        sel.value = stored;
+      })
+      .catch(function () { /* 用户列表加载失败时仍可用「我的数据/全部用户」 */ });
+  }
+
   function mountAdminEntry() {
     fetch('/api/auth/status', { credentials: 'same-origin', cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (data) {
-        if (!data || !data.isAdmin) return;
+        if (!data) return;
+
+        // 同一浏览器切换账号：清掉上一个账号的缓存，避免离线兜底时串数据
+        var visitor = data.visitor || null;
+        var id = visitor && visitor.name ? (visitor.name + '|' + (visitor.role || '')) : '';
+        var prev = storageGet(IDENTITY_KEY);
+        if (prev && id && prev !== id) clearUserCaches();
+        if (id) storageSet(IDENTITY_KEY, id);
+
+        if (!data.isAdmin) return;
+
         var actions = document.querySelector('.topbar-actions');
         if (!actions) return;
 
@@ -90,21 +251,11 @@
             '<path d="M4 5.5h16v14H4z"/><path d="M8 9h8M8 12.5h8M8 16h5"/></svg>'
           ));
         }
+
+        // 数据范围（仅管理员可见）
+        mountScopeSelect(true);
       })
       .catch(function () { /* 入口加载失败不影响原任务页面 */ });
-  }
-
-  // 接口 401 -> 回登录页。
-  var rawFetch = window.fetch;
-  if (typeof rawFetch === 'function') {
-    window.fetch = function () {
-      return rawFetch.apply(this, arguments).then(function (res) {
-        if (res && res.status === 401 && location.pathname !== '/login') {
-          window.location.replace('/login');
-        }
-        return res;
-      });
-    };
   }
 
   if (location.pathname === '/' || location.pathname === '/index.html') {

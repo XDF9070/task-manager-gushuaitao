@@ -495,6 +495,25 @@ app.use((req, res, next) => {
   return res.status(401).send('未登录');
 });
 
+// 把已通过鉴权的登录身份挂到 req.auth，供后续业务接口按用户隔离数据。
+//   · 名册模式（v2 会话）才有 rosterId / role / isAdmin
+//   · 旧的单密码模式（v1 会话）或未登录时为 null，业务层保持原有的共享行为
+app.use((req, res, next) => {
+  if (!AUTH_ENABLED) { req.auth = null; return next(); }
+  const session = getSession(req);
+  if (session && session.version === 2 && session.rosterId) {
+    req.auth = {
+      rosterId: session.rosterId,
+      name: session.name || '',
+      role: session.role || '',
+      isAdmin: isAdminRequest(req)
+    };
+  } else {
+    req.auth = null;
+  }
+  next();
+});
+
 function requireAdmin(req, res, next) {
   if (!isAdminRequest(req)) {
     return res.status(403).json({
