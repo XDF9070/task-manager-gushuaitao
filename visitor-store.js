@@ -6,7 +6,7 @@
 //
 // 数据表沿用 public.visitor_roster：
 //   · role: student / teacher / admin
-//   · password_hash: 可选；为空表示使用站点默认口令（学生=访问密码，教师=教师口令）
+//   · password_hash: 可选；为空表示使用站点默认访问密码
 //   · last_login_at / updated_at: 最近登录与更新时间（migration-v8 新增）
 // ============================================================
 

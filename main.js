@@ -3,13 +3,12 @@
 //
 // 默认行为与原来一致：只校验 SITE_PASSWORD。
 // 设置 VISITOR_AUTH_ENABLED=1 后：
-//   1. 学生使用「姓名 + 访问密码」登录（学生入口）；
-//   2. 教师使用「教师姓名 + TEACHER_PASSWORD」登录（教师入口）；
-//   3. 管理员使用「管理员姓名 + 密码」登录（管理员入口），
+//   1. 学生和教师统称普通用户，使用「姓名 + 访问密码」登录（用户访问）；
+//   2. 管理员使用「管理员姓名 + 密码」登录（管理员入口），
 //      可进入「访问记录」和「用户管理」；
-//   4. 管理员可在「用户管理」中新增、编辑、禁用、删除用户并重置密码；
+//   3. 管理员可在「用户管理」中新增、编辑、禁用、删除用户并重置密码；
 //      为用户设置独立密码后，该用户改用独立密码登录。
-//   5. 管理员身份 = 角色为 admin，或姓名在 ADMIN_VISITOR_NAMES 中。
+//   4. 管理员身份 = 角色为 admin，或姓名在 ADMIN_VISITOR_NAMES 中。
 //
 // 原有 server.js、任务表、用户设置和相册业务不需要改动。
 // ============================================================
@@ -53,8 +52,6 @@ function resolveTrustProxy() {
 
 const TRUST_PROXY = resolveTrustProxy();
 const SITE_PASSWORD = (process.env.SITE_PASSWORD || '').trim();
-const TEACHER_PASSWORD_CONFIGURED = !!(process.env.TEACHER_PASSWORD || '').trim();
-const TEACHER_PASSWORD = (process.env.TEACHER_PASSWORD || SITE_PASSWORD).trim();
 const AUTH_ENABLED = SITE_PASSWORD.length > 0;
 const VISITOR_AUTH_ENABLED = AUTH_ENABLED && visitorStore.isEnabled();
 
@@ -373,7 +370,7 @@ app.post('/api/login', async (req, res) => {
   const body = req.body || {};
   const password = typeof body.password === 'string' ? body.password : '';
   const name = typeof body.name === 'string' ? body.name.trim() : '';
-  const entry = ['student', 'teacher', 'admin'].includes(body.entry) ? body.entry : 'student';
+  const entry = body.entry === 'admin' ? 'admin' : 'student';
 
   if (!password) {
     return res.status(400).json({ success: false, code: 'EMPTY_PASSWORD', message: '请输入访问密码' });
@@ -395,13 +392,6 @@ app.post('/api/login', async (req, res) => {
       message: '名册模式必须配置独立的 SESSION_SECRET，不能使用访问密码派生密钥'
     });
   }
-  if (VISITOR_AUTH_ENABLED && entry === 'teacher' && !TEACHER_PASSWORD_CONFIGURED) {
-    return res.status(503).json({
-      success: false,
-      code: 'TEACHER_PASSWORD_NOT_CONFIGURED',
-      message: '教师入口尚未配置独立的 TEACHER_PASSWORD'
-    });
-  }
 
   let visitor = null;
 
@@ -412,16 +402,18 @@ app.post('/api/login', async (req, res) => {
       return handleVisitorStoreError(res, err);
     }
 
-    const roleOk = !!(visitor && visitor.role === entry);
+    // 用户访问：学生、教师均可；管理员入口：仅管理员
+    const roleOk = !!(visitor && (entry === 'admin'
+      ? visitor.role === 'admin'
+      : (visitor.role === 'student' || visitor.role === 'teacher')));
     let passwordOk = false;
 
     if (roleOk && visitor.password_hash) {
       // 已设置独立密码的账号：只认独立密码，站点默认口令失效
       passwordOk = await verifyPassword(password, visitor.password_hash);
     } else {
-      // 未设置独立密码：沿用站点默认口令（教师=教师口令，学生/管理员=访问密码）
-      const expectedPassword = entry === 'teacher' ? TEACHER_PASSWORD : SITE_PASSWORD;
-      passwordOk = checkSecret(password, expectedPassword);
+      // 未设置独立密码：沿用站点访问密码
+      passwordOk = checkSecret(password, SITE_PASSWORD);
     }
 
     if (!roleOk || !passwordOk) {
