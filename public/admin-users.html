@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<title>用户管理 · 任务助手</title>
+<style>
+  :root { --brand:#6366f1; --ink:#202334; --muted:#73798c; --line:#e8eaf2; --bg:#f4f6fc; --danger:#d84045; --ok:#18794e; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; color:var(--ink); background:var(--bg); font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif; }
+  header { position:sticky; top:0; z-index:5; background:rgba(255,255,255,.94); border-bottom:1px solid var(--line); backdrop-filter:blur(12px); }
+  .header-inner { max-width:1280px; margin:auto; padding:16px 24px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
+  h1 { margin:0; font-size:20px; }
+  .subtitle { margin:4px 0 0; color:var(--muted); font-size:12px; }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; }
+  button,.button { min-height:38px; padding:0 15px; border:1px solid var(--line); border-radius:10px; background:#fff; color:#42475a; font:600 13px inherit; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; justify-content:center; white-space:nowrap; }
+  button:hover,.button:hover { border-color:#c9cdf8; color:var(--brand); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  button.primary { color:#fff; border-color:transparent; background:linear-gradient(135deg,#6366f1,#8b5cf6); }
+  button.primary:hover { color:#fff; }
+  button.danger { color:var(--danger); }
+  button.danger:hover { border-color:#f3bfc1; }
+  button.small { min-height:30px; padding:0 10px; font-size:12px; border-radius:8px; }
+  main { max-width:1280px; margin:24px auto 40px; padding:0 24px; }
+  .panel { background:#fff; border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 24px rgba(40,45,90,.04); }
+  .filters { padding:16px; display:flex; flex-wrap:wrap; gap:10px; margin-bottom:16px; align-items:center; }
+  input,select { height:38px; padding:0 12px; border:1px solid var(--line); border-radius:10px; background:#fafbfe; color:var(--ink); font:13px inherit; outline:none; }
+  input { width:190px; }
+  input:focus,select:focus { border-color:var(--brand); box-shadow:0 0 0 3px rgba(99,102,241,.1); }
+  .spacer { flex:1; }
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:16px; }
+  .stat { padding:17px 18px; }
+  .stat-label { color:var(--muted); font-size:12px; }
+  .stat-value { margin-top:7px; font-size:25px; font-weight:700; }
+  #status { min-height:22px; margin:0 0 10px; color:var(--muted); font-size:13px; }
+  #status.error { color:var(--danger); }
+  #status.ok { color:var(--ok); }
+  .table-wrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { padding:12px 14px; border-bottom:1px solid #eff1f6; text-align:left; vertical-align:middle; white-space:nowrap; }
+  th { color:#656b7e; background:#fafbfe; font-size:12px; font-weight:600; }
+  tbody tr:hover { background:#fafaff; }
+  tbody tr:last-child td { border-bottom:0; }
+  .name { font-weight:600; }
+  .self-tag { margin-left:6px; padding:1px 7px; border-radius:999px; background:#eef0ff; color:#5a5fd6; font-size:11px; font-weight:600; }
+  .badge { display:inline-flex; align-items:center; min-height:24px; padding:0 9px; border-radius:999px; font-size:12px; font-weight:600; }
+  .role-admin { color:#5b3fd1; background:#efeaff; }
+  .role-teacher { color:#1d5bbf; background:#e8f1ff; }
+  .role-student { color:#3f4759; background:#eef0f5; }
+  .enabled { color:var(--ok); background:#e9f8f0; }
+  .disabled { color:#b23a3f; background:#fff0f0; }
+  .pwd-default { color:#8a6a1a; background:#fff6e0; }
+  .pwd-own { color:var(--ok); background:#e9f8f0; }
+  .muted { color:var(--muted); }
+  .ops { display:flex; gap:6px; flex-wrap:nowrap; }
+  .empty { padding:50px 20px; text-align:center; color:var(--muted); }
+  .note { margin:14px 2px 0; color:#8b90a0; font-size:12px; line-height:1.7; }
+
+  /* 弹窗 */
+  .mask { position:fixed; inset:0; z-index:20; background:rgba(24,28,55,.45); display:flex; align-items:center; justify-content:center; padding:18px; }
+  .dialog { width:100%; max-width:440px; max-height:calc(100vh - 36px); overflow-y:auto; background:#fff; border-radius:18px; padding:24px 24px 18px; box-shadow:0 30px 60px -20px rgba(20,25,70,.35); }
+  .dialog h2 { margin:0 0 4px; font-size:18px; }
+  .dialog .hint { margin:0 0 16px; color:var(--muted); font-size:12px; line-height:1.6; }
+  .field { margin-bottom:14px; }
+  .field label { display:block; margin-bottom:7px; font-size:12.5px; font-weight:600; color:#4b5063; }
+  .field input, .field select { width:100%; height:42px; }
+  .field .tip { margin-top:6px; color:#9aa0b4; font-size:11.5px; line-height:1.55; }
+  .dialog-msg { min-height:18px; margin:2px 0 8px; color:var(--danger); font-size:12.5px; }
+  .dialog-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:6px; }
+
+  @media(max-width:760px) {
+    .header-inner,main { padding-left:14px; padding-right:14px; }
+    main { margin-top:14px; }
+    .stats { grid-template-columns:repeat(2,1fr); }
+    .filters { align-items:stretch; }
+    input,select { flex:1; min-width:130px; }
+    .header-inner { align-items:flex-start; gap:10px; }
+    .actions { gap:6px; }
+    .actions .button, .actions button { min-height:34px; padding:0 11px; font-size:12px; }
+    h1 { font-size:18px; white-space:nowrap; }
+    .subtitle { display:none; }
+    .spacer { display:none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-inner">
+    <div>
+      <h1>用户管理</h1>
+      <p class="subtitle">仅站点管理员可见 · 数据来自 visitor_roster</p>
+    </div>
+    <div class="actions">
+      <a class="button" href="/admin/visits">访问记录</a>
+      <a class="button" href="/">返回任务助手</a>
+      <button type="button" id="logoutBtn">退出</button>
+    </div>
+  </div>
+</header>
+<main>
+  <form class="panel filters" id="filters">
+    <input id="qFilter" type="text" maxlength="40" placeholder="搜索姓名" aria-label="搜索姓名">
+    <select id="roleFilter" aria-label="按角色筛选">
+      <option value="">全部角色</option>
+      <option value="admin">管理员</option>
+      <option value="teacher">教师</option>
+      <option value="student">学生</option>
+    </select>
+    <select id="statusFilter" aria-label="按状态筛选">
+      <option value="">全部状态</option>
+      <option value="enabled">已启用</option>
+      <option value="disabled">已禁用</option>
+    </select>
+    <button class="primary" type="submit">查询</button>
+    <button type="button" id="resetBtn">重置</button>
+    <span class="spacer"></span>
+    <button type="button" class="primary" id="addBtn">＋ 新增用户</button>
+  </form>
+
+  <section class="stats">
+    <div class="panel stat"><div class="stat-label">用户总数</div><div class="stat-value" id="statTotal">—</div></div>
+    <div class="panel stat"><div class="stat-label">启用中</div><div class="stat-value" id="statEnabled">—</div></div>
+    <div class="panel stat"><div class="stat-label">已禁用</div><div class="stat-value" id="statDisabled">—</div></div>
+    <div class="panel stat"><div class="stat-label">管理员</div><div class="stat-value" id="statAdmin">—</div></div>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+  <section class="panel table-wrap">
+    <table>
+      <thead><tr><th>姓名</th><th>角色</th><th>班级</th><th>密码</th><th>状态</th><th>最近登录</th><th>操作</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="empty" id="empty" hidden>暂时没有符合条件的用户</div>
+  </section>
+  <p class="note">说明：角色分学生、教师、管理员；管理员可管理本页用户与查看访问记录。用户未设置独立密码时使用站点默认口令（学生/管理员为访问密码，教师为教师口令）；设置独立密码后默认口令对该账号失效。</p>
+</main>
+
+<!-- 新增 / 编辑用户 -->
+<div class="mask" id="userModal" hidden>
+  <form class="dialog" id="userForm" novalidate>
+    <h2 id="userModalTitle">新增用户</h2>
+    <p class="hint" id="userModalHint">为用户创建登录身份，姓名需与登录时填写的一致。</p>
+    <input type="hidden" id="fId">
+    <div class="field">
+      <label for="fName">姓名</label>
+      <input id="fName" type="text" maxlength="40" placeholder="请输入姓名" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="fRole">角色</label>
+      <select id="fRole">
+        <option value="student">学生（普通用户）</option>
+        <option value="teacher">教师（普通用户）</option>
+        <option value="admin">管理员</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="fClass">班级</label>
+      <input id="fClass" type="text" maxlength="60" placeholder="留空则使用默认班级">
+    </div>
+    <div class="field" id="fPwdField">
+      <label for="fPassword">初始密码（可选）</label>
+      <input id="fPassword" type="password" maxlength="64" placeholder="留空则使用站点默认口令" autocomplete="new-password">
+      <div class="tip">设置独立密码后，该用户需用此密码登录（至少 6 位）；留空则沿用站点默认口令。</div>
+    </div>
+    <div class="dialog-msg" id="userModalMsg"></div>
+    <div class="dialog-actions">
+      <button type="button" id="userCancelBtn">取消</button>
+      <button type="submit" class="primary" id="userSaveBtn">保存</button>
+    </div>
+  </form>
+</div>
+
+<!-- 重置密码 -->
+<div class="mask" id="pwdModal" hidden>
+  <form class="dialog" id="pwdForm" novalidate>
+    <h2>重置密码</h2>
+    <p class="hint" id="pwdHint">为用户设置新的独立密码（至少 6 位）。</p>
+    <input type="hidden" id="pwdId">
+    <div class="field">
+      <label for="newPwd">新密码</label>
+      <input id="newPwd" type="password" maxlength="64" placeholder="请输入新密码" autocomplete="new-password">
+    </div>
+    <div class="dialog-msg" id="pwdModalMsg"></div>
+    <div class="dialog-actions">
+      <button type="button" id="pwdClearBtn" hidden>恢复默认口令</button>
+      <button type="button" id="pwdCancelBtn">取消</button>
+      <button type="submit" class="primary" id="pwdSaveBtn">确认重置</button>
+    </div>
+  </form>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var state = { items: [], me: null };
+
+  var rows = document.getElementById('rows');
+  var empty = document.getElementById('empty');
+  var statusEl = document.getElementById('status');
+
+  var roleNames = { student: '学生', teacher: '教师', admin: '管理员' };
+
+  function cell(text, className) {
+    var td = document.createElement('td');
+    td.textContent = text || '—';
+    if (className) td.className = className;
+    return td;
+  }
+
+  function badge(text, className) {
+    var span = document.createElement('span');
+    span.className = 'badge ' + className;
+    span.textContent = text;
+    var td = document.createElement('td');
+    td.appendChild(span);
+    return td;
+  }
+
+  function formatTime(value) {
+    if (!value) return '—';
+    var date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function setStatus(text, type) {
+    statusEl.className = type || '';
+    statusEl.textContent = text || '';
+  }
+
+  function api(url, options) {
+    return fetch(url, Object.assign({ credentials: 'same-origin', cache: 'no-store' }, options || {}))
+      .then(function (r) {
+        if (r.status === 401) { window.location.replace('/login'); throw new Error('登录已过期'); }
+        return r.json().catch(function () { return {}; }).then(function (data) {
+          return { status: r.status, data: data };
+        });
+      })
+      .then(function (res) {
+        if (res.status < 200 || res.status >= 300 || !res.data || !res.data.success) {
+          var msg = (res.data && res.data.message) || ('请求失败（HTTP ' + res.status + '）');
+          var err = new Error(msg);
+          err.code = res.data && res.data.code;
+          throw err;
+        }
+        return res.data;
+      });
+  }
+
+  function isSelf(u) {
+    return !!(state.me && state.me.id && u && u.id === state.me.id);
+  }
+
+  function render(items) {
+    rows.textContent = '';
+    items.forEach(function (u) {
+      var tr = document.createElement('tr');
+
+      var nameTd = document.createElement('td');
+      var nameSpan = document.createElement('span');
+      nameSpan.className = 'name';
+      nameSpan.textContent = u.name;
+      nameTd.appendChild(nameSpan);
+      if (isSelf(u)) {
+        var tag = document.createElement('span');
+        tag.className = 'self-tag';
+        tag.textContent = '当前账号';
+        nameTd.appendChild(tag);
+      }
+      tr.appendChild(nameTd);
+
+      tr.appendChild(badge(roleNames[u.role] || u.role, 'role-' + (u.role || 'student')));
+      tr.appendChild(cell(u.className || '—', 'muted'));
+      tr.appendChild(badge(u.hasPassword ? '独立密码' : '默认口令', u.hasPassword ? 'pwd-own' : 'pwd-default'));
+      tr.appendChild(badge(u.enabled ? '已启用' : '已禁用', u.enabled ? 'enabled' : 'disabled'));
+      tr.appendChild(cell(formatTime(u.lastLoginAt), 'muted'));
+
+      var opsTd = document.createElement('td');
+      var ops = document.createElement('div');
+      ops.className = 'ops';
+
+      var editBtn = document.createElement('button');
+      editBtn.type = 'button'; editBtn.className = 'small'; editBtn.textContent = '编辑';
+      editBtn.setAttribute('data-act', 'edit'); editBtn.setAttribute('data-id', u.id);
+      ops.appendChild(editBtn);
+
+      var pwdBtn = document.createElement('button');
+      pwdBtn.type = 'button'; pwdBtn.className = 'small'; pwdBtn.textContent = '重置密码';
+      pwdBtn.setAttribute('data-act', 'password'); pwdBtn.setAttribute('data-id', u.id);
+      ops.appendChild(pwdBtn);
+
+      var toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button'; toggleBtn.className = 'small';
+      toggleBtn.textContent = u.enabled ? '禁用' : '启用';
+      toggleBtn.setAttribute('data-act', 'toggle'); toggleBtn.setAttribute('data-id', u.id);
+      if (isSelf(u) && u.enabled) { toggleBtn.disabled = true; toggleBtn.title = '不能禁用当前登录账号'; }
+      ops.appendChild(toggleBtn);
+
+      var delBtn = document.createElement('button');
+      delBtn.type = 'button'; delBtn.className = 'small danger'; delBtn.textContent = '删除';
+      delBtn.setAttribute('data-act', 'delete'); delBtn.setAttribute('data-id', u.id);
+      if (isSelf(u)) { delBtn.disabled = true; delBtn.title = '不能删除当前登录账号'; }
+      ops.appendChild(delBtn);
+
+      opsTd.appendChild(ops);
+      tr.appendChild(opsTd);
+      rows.appendChild(tr);
+    });
+    empty.hidden = items.length > 0;
+  }
+
+  function renderCounts(counts) {
+    document.getElementById('statTotal').textContent = counts.total;
+    document.getElementById('statEnabled').textContent = counts.enabled;
+    document.getElementById('statDisabled').textContent = counts.disabled;
+    document.getElementById('statAdmin').textContent = counts.admin;
+  }
+
+  function load(okMessage) {
+    var params = new URLSearchParams();
+    var q = document.getElementById('qFilter').value.trim();
+    var role = document.getElementById('roleFilter').value;
+    var status = document.getElementById('statusFilter').value;
+    if (q) params.set('q', q);
+    if (role) params.set('role', role);
+    if (status) params.set('status', status);
+
+    setStatus('正在读取用户列表…', '');
+    return api('/api/admin/users' + (params.toString() ? '?' + params.toString() : ''))
+      .then(function (res) {
+        var data = res.data || {};
+        state.items = data.items || [];
+        state.me = data.me || null;
+        render(state.items);
+        renderCounts(data.counts || { total: state.items.length, enabled: 0, disabled: 0, admin: 0 });
+        setStatus(okMessage || ('已加载 ' + state.items.length + ' 个用户'), okMessage ? 'ok' : '');
+      })
+      .catch(function (err) {
+        setStatus(err.message || '读取用户列表失败', 'error');
+        render([]);
+      });
+  }
+
+  function findUser(id) {
+    for (var i = 0; i < state.items.length; i++) {
+      if (state.items[i].id === id) return state.items[i];
+    }
+    return null;
+  }
+
+  /* ---------- 新增 / 编辑弹窗 ---------- */
+  var userModal = document.getElementById('userModal');
+  var userForm = document.getElementById('userForm');
+  var userModalMsg = document.getElementById('userModalMsg');
+  var fId = document.getElementById('fId');
+  var fName = document.getElementById('fName');
+  var fRole = document.getElementById('fRole');
+  var fClass = document.getElementById('fClass');
+  var fPassword = document.getElementById('fPassword');
+  var fPwdField = document.getElementById('fPwdField');
+
+  function openUserModal(user) {
+    userModalMsg.textContent = '';
+    if (user) {
+      fId.value = user.id;
+      fName.value = user.name;
+      fRole.value = user.role;
+      fClass.value = user.className || '';
+      fPwdField.hidden = true;
+      fPassword.value = '';
+      document.getElementById('userModalTitle').textContent = '编辑用户';
+      document.getElementById('userModalHint').textContent = isSelf(user)
+        ? '正在编辑当前登录账号：只能修改班级，姓名与角色不可修改。'
+        : '修改后立即生效，被禁用或改角色的用户需重新登录。';
+      fName.disabled = isSelf(user);
+      fRole.disabled = isSelf(user);
+    } else {
+      fId.value = '';
+      fName.value = '';
+      fRole.value = 'student';
+      fClass.value = '';
+      fPassword.value = '';
+      fPwdField.hidden = false;
+      document.getElementById('userModalTitle').textContent = '新增用户';
+      document.getElementById('userModalHint').textContent = '为用户创建登录身份，姓名需与登录时填写的一致。';
+      fName.disabled = false;
+      fRole.disabled = false;
+    }
+    userModal.hidden = false;
+    setTimeout(function () { if (!user) fName.focus(); }, 30);
+  }
+
+  function closeUserModal() { userModal.hidden = true; }
+
+  document.getElementById('addBtn').addEventListener('click', function () { openUserModal(null); });
+  document.getElementById('userCancelBtn').addEventListener('click', closeUserModal);
+  userModal.addEventListener('click', function (e) { if (e.target === userModal) closeUserModal(); });
+
+  userForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    userModalMsg.textContent = '';
+    var id = fId.value;
+    var payload = {
+      name: fName.value.trim(),
+      role: fRole.value,
+      className: fClass.value.trim()
+    };
+    if (!id) {
+      var pwd = fPassword.value;
+      if (pwd) payload.password = pwd;
+    }
+    if (!payload.name) { userModalMsg.textContent = '请输入姓名'; fName.focus(); return; }
+
+    var btn = document.getElementById('userSaveBtn');
+    btn.disabled = true;
+    var req = id
+      ? api('/api/admin/users/' + encodeURIComponent(id), {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+        })
+      : api('/api/admin/users', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+        });
+
+    req.then(function () {
+      closeUserModal();
+      load(id ? '用户已更新' : '用户已新增');
+    }).catch(function (err) {
+      userModalMsg.textContent = err.message || '保存失败';
+    }).then(function () { btn.disabled = false; });
+  });
+
+  /* ---------- 重置密码弹窗 ---------- */
+  var pwdModal = document.getElementById('pwdModal');
+  var pwdForm = document.getElementById('pwdForm');
+  var pwdModalMsg = document.getElementById('pwdModalMsg');
+  var pwdId = document.getElementById('pwdId');
+  var newPwd = document.getElementById('newPwd');
+  var pwdClearBtn = document.getElementById('pwdClearBtn');
+  var pwdTarget = null;
+
+  function openPwdModal(user) {
+    pwdTarget = user;
+    pwdId.value = user.id;
+    newPwd.value = '';
+    pwdModalMsg.textContent = '';
+    document.getElementById('pwdHint').textContent = '为用户「' + user.name + '」设置新的独立密码（至少 6 位）。';
+    pwdClearBtn.hidden = !user.hasPassword;
+    pwdModal.hidden = false;
+    setTimeout(function () { newPwd.focus(); }, 30);
+  }
+
+  function closePwdModal() { pwdModal.hidden = true; }
+
+  document.getElementById('pwdCancelBtn').addEventListener('click', closePwdModal);
+  pwdModal.addEventListener('click', function (e) { if (e.target === pwdModal) closePwdModal(); });
+
+  pwdForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    pwdModalMsg.textContent = '';
+    var value = newPwd.value;
+    if (!value) { pwdModalMsg.textContent = '请输入新密码'; newPwd.focus(); return; }
+    var btn = document.getElementById('pwdSaveBtn');
+    btn.disabled = true;
+    api('/api/admin/users/' + encodeURIComponent(pwdId.value), {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: value })
+    }).then(function () {
+      closePwdModal();
+      load('密码已重置');
+    }).catch(function (err) {
+      pwdModalMsg.textContent = err.message || '重置失败';
+    }).then(function () { btn.disabled = false; });
+  });
+
+  pwdClearBtn.addEventListener('click', function () {
+    if (!pwdTarget) return;
+    if (!window.confirm('确定清除「' + pwdTarget.name + '」的独立密码吗？清除后该账号改用站点默认口令登录。')) return;
+    pwdClearBtn.disabled = true;
+    api('/api/admin/users/' + encodeURIComponent(pwdId.value), {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clearPassword: true })
+    }).then(function () {
+      closePwdModal();
+      load('已恢复默认口令');
+    }).catch(function (err) {
+      pwdModalMsg.textContent = err.message || '操作失败';
+    }).then(function () { pwdClearBtn.disabled = false; });
+  });
+
+  /* ---------- 表格操作 ---------- */
+  rows.addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-act]');
+    if (!btn || btn.disabled) return;
+    var user = findUser(btn.getAttribute('data-id'));
+    if (!user) return;
+    var act = btn.getAttribute('data-act');
+
+    if (act === 'edit') return openUserModal(user);
+    if (act === 'password') return openPwdModal(user);
+
+    if (act === 'toggle') {
+      btn.disabled = true;
+      api('/api/admin/users/' + encodeURIComponent(user.id), {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !user.enabled })
+      }).then(function () {
+        load(user.enabled ? '已禁用「' + user.name + '」' : '已启用「' + user.name + '」');
+      }).catch(function (err) {
+        setStatus(err.message || '操作失败', 'error');
+        btn.disabled = false;
+      });
+      return;
+    }
+
+    if (act === 'delete') {
+      if (!window.confirm('确定删除用户「' + user.name + '」吗？删除后该姓名将无法登录，其历史访问记录仍会保留。')) return;
+      btn.disabled = true;
+      api('/api/admin/users/' + encodeURIComponent(user.id), { method: 'DELETE' })
+        .then(function () {
+          load('已删除用户「' + user.name + '」');
+        }).catch(function (err) {
+          setStatus(err.message || '删除失败', 'error');
+          btn.disabled = false;
+        });
+    }
+  });
+
+  /* ---------- 筛选与退出 ---------- */
+  document.getElementById('filters').addEventListener('submit', function (e) { e.preventDefault(); load(); });
+  document.getElementById('resetBtn').addEventListener('click', function () {
+    document.getElementById('qFilter').value = '';
+    document.getElementById('roleFilter').value = '';
+    document.getElementById('statusFilter').value = '';
+    load();
+  });
+  document.getElementById('logoutBtn').addEventListener('click', function () {
+    fetch('/api/logout', { method: 'POST', credentials: 'same-origin' })
+      .catch(function () {})
+      .then(function () { window.location.replace('/login'); });
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') { closeUserModal(); closePwdModal(); }
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>
