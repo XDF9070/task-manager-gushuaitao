@@ -93,7 +93,7 @@
   .sub { margin: 0 0 22px; font-size: 13.5px; color: var(--muted); line-height: 1.6; }
   .entry-tabs {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr 1fr 1fr;
     gap: 5px;
     padding: 4px;
     margin-bottom: 18px;
@@ -219,6 +219,7 @@
     <div class="entry-tabs" id="entryTabs" hidden>
       <button type="button" class="entry-tab active" data-entry="student" aria-pressed="true">学生访问</button>
       <button type="button" class="entry-tab" data-entry="teacher" aria-pressed="false">教师入口</button>
+      <button type="button" class="entry-tab" data-entry="admin" aria-pressed="false">管理员入口</button>
     </div>
 
     <div class="field" id="nameField" hidden>
@@ -300,16 +301,23 @@
   }
 
   function updateEntry(entry) {
-    currentEntry = entry === 'teacher' ? 'teacher' : 'student';
+    currentEntry = (entry === 'teacher' || entry === 'admin') ? entry : 'student';
     var tabs = entryTabs.querySelectorAll('.entry-tab');
     Array.prototype.forEach.call(tabs, function (tab) {
       var active = tab.getAttribute('data-entry') === currentEntry;
       tab.classList.toggle('active', active);
       tab.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
-    var teacher = currentEntry === 'teacher';
-    passwordLabel.textContent = teacher ? '教师口令' : '访问密码';
-    input.placeholder = teacher ? '请输入教师口令' : '请输入访问密码';
+    if (currentEntry === 'teacher') {
+      passwordLabel.textContent = '教师口令';
+      input.placeholder = '请输入教师口令';
+    } else if (currentEntry === 'admin') {
+      passwordLabel.textContent = '管理员密码';
+      input.placeholder = '请输入管理员密码';
+    } else {
+      passwordLabel.textContent = '访问密码';
+      input.placeholder = '请输入访问密码';
+    }
     clearError();
   }
 
@@ -344,7 +352,7 @@
       nameField.hidden = false;
       entryTabs.hidden = false;
       nameInput.required = true;
-      sub.textContent = '请按名册填写姓名。学生使用访问密码，教师请切换教师入口。';
+      sub.textContent = '请按名册选择入口并填写姓名：学生用访问密码，教师用教师口令，管理员用管理员密码。';
       nameInput.focus();
     })
     .catch(function () {
