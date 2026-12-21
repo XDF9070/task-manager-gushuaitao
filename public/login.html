@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="robots" content="noindex, nofollow">
 <meta name="theme-color" content="#6366f1">
-<title>登录 · 任务助手</title>
+<title>登录 / 注册 · 任务助手</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236366f1'/%3E%3Cstop offset='1' stop-color='%238b5cf6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M9 16.5l5 5 9-11' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
   :root {
@@ -15,6 +15,7 @@
     --muted: #6b7280;
     --line: #e5e7f0;
     --danger: #e5484d;
+    --success: #16a34a;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -91,7 +92,7 @@
   .logo svg { width: 27px; height: 27px; stroke: #fff; stroke-width: 2.6; fill: none; stroke-linecap: round; stroke-linejoin: round; }
   h1 { margin: 0 0 8px; font-size: 23px; letter-spacing: -.3px; font-weight: 700; }
   .sub { margin: 0 0 22px; font-size: 13.5px; color: var(--muted); line-height: 1.6; }
-  .entry-tabs {
+  .mode-tabs, .entry-tabs {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 5px;
@@ -100,6 +101,7 @@
     border-radius: 12px;
     background: #eef0f8;
   }
+  .mode-tabs { margin-bottom: 14px; }
   .entry-tab {
     height: 38px;
     border: 0;
@@ -159,7 +161,9 @@
     transition: opacity .16s;
   }
   .msg.show { opacity: 1; }
+  .msg.ok { color: var(--success); }
   .msg svg { width: 15px; height: 15px; flex: none; stroke: currentColor; stroke-width: 1.9; fill: none; stroke-linecap: round; }
+  .msg.ok svg path:last-child { display: none; }
   button.submit {
     width: 100%;
     height: 48px;
@@ -227,6 +231,11 @@
   <h1>任务助手</h1>
   <p class="sub" id="sub">该站点已开启访问保护，请输入访问密码后继续。</p>
 
+  <div class="mode-tabs" id="modeTabs" hidden>
+    <button type="button" class="entry-tab active" data-mode="login" aria-pressed="true">登录</button>
+    <button type="button" class="entry-tab" data-mode="register" aria-pressed="false">注册</button>
+  </div>
+
   <form id="loginForm" autocomplete="off" novalidate>
     <div class="entry-tabs" id="entryTabs" hidden>
       <button type="button" class="entry-tab active" data-entry="student" aria-pressed="true">用户访问</button>
@@ -264,7 +273,61 @@
       <span class="spinner"></span>
       <span class="label">进入系统</span>
     </button>
-    <p class="pwd-hint">密码由管理员分配，请联系管理员。</p>
+    <p class="pwd-hint" id="loginHint">密码由管理员分配，请联系管理员。首次使用可点击上方「注册」自助设置密码。</p>
+  </form>
+
+  <form id="registerForm" autocomplete="off" novalidate hidden>
+    <div class="field">
+      <label for="regName">姓名</label>
+      <div class="input-wrap">
+        <input type="text" id="regName" name="regName" placeholder="请输入名册中的真实姓名"
+               autocomplete="name" autocapitalize="off" spellcheck="false" maxlength="40">
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="regCode">注册口令 / 邀请码</label>
+      <div class="input-wrap">
+        <input type="password" id="regCode" name="regCode" placeholder="请输入管理员发放的注册口令"
+               autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128">
+        <button type="button" class="toggle-eye" id="eyeRegCode" aria-label="显示注册口令" title="显示注册口令">
+          <svg viewBox="0 0 24 24"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="regPassword">设置密码</label>
+      <div class="input-wrap">
+        <input type="password" id="regPassword" name="regPassword" placeholder="至少 6 位，不超过 64 位"
+               autocomplete="new-password" autocapitalize="off" spellcheck="false" maxlength="64">
+        <button type="button" class="toggle-eye" id="eyeRegPassword" aria-label="显示密码" title="显示密码">
+          <svg viewBox="0 0 24 24"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="regConfirm">确认密码</label>
+      <div class="input-wrap">
+        <input type="password" id="regConfirm" name="regConfirm" placeholder="请再次输入密码"
+               autocomplete="new-password" autocapitalize="off" spellcheck="false" maxlength="64">
+        <button type="button" class="toggle-eye" id="eyeRegConfirm" aria-label="显示密码" title="显示密码">
+          <svg viewBox="0 0 24 24"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="msg" id="regMsg" role="alert" aria-live="polite">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><circle cx="12" cy="16.6" r=".9" fill="currentColor" stroke="none"/></svg>
+      <span id="regMsgText"></span>
+    </div>
+
+    <button type="submit" class="submit" id="regSubmitBtn">
+      <span class="spinner"></span>
+      <span class="label">立即注册</span>
+    </button>
+    <p class="pwd-hint">注册口令由管理员发放；一个名册身份只能注册一次，角色由系统名册确定。</p>
   </form>
 
   <div class="foot">访问记录仅用于课程演示与访问统计。<br>任务助手 V3.0 · Powered by Supabase</div>
@@ -272,44 +335,76 @@
 
 <script>
 (function () {
-  var form = document.getElementById('loginForm');
+  var card = document.getElementById('card');
+  var modeTabs = document.getElementById('modeTabs');
+  var loginForm = document.getElementById('loginForm');
+  var registerForm = document.getElementById('registerForm');
+  var sub = document.getElementById('sub');
   var input = document.getElementById('password');
   var nameInput = document.getElementById('visitorName');
   var nameField = document.getElementById('nameField');
   var entryTabs = document.getElementById('entryTabs');
   var passwordLabel = document.getElementById('passwordLabel');
-  var sub = document.getElementById('sub');
-  var msg = document.getElementById('msg');
-  var msgText = document.getElementById('msgText');
-  var btn = document.getElementById('submitBtn');
-  var card = document.getElementById('card');
+  var loginMsg = document.getElementById('msg');
+  var loginMsgText = document.getElementById('msgText');
+  var loginBtn = document.getElementById('submitBtn');
+  var loginHint = document.getElementById('loginHint');
   var eye = document.getElementById('toggleEye');
   var eyeIcon = document.getElementById('eyeIcon');
+
+  var regName = document.getElementById('regName');
+  var regCode = document.getElementById('regCode');
+  var regPassword = document.getElementById('regPassword');
+  var regConfirm = document.getElementById('regConfirm');
+  var regMsg = document.getElementById('regMsg');
+  var regMsgText = document.getElementById('regMsgText');
+  var regBtn = document.getElementById('regSubmitBtn');
+
   var visitorEnabled = false;
   var currentEntry = 'student';
+  var currentMode = 'login';
+  var registeredName = '';
 
   var EYE_OPEN = '<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/>';
   var EYE_OFF = '<path d="M3 3l18 18"/><path d="M10.6 6.1A9.7 9.7 0 0112 5.5c6.4 0 10 6.5 10 6.5a17 17 0 01-3.2 4"/><path d="M6.6 7.8A16.6 16.6 0 002 12s3.6 6.5 10 6.5c1.5 0 2.8-.35 4-.95"/><path d="M9.9 9.9a3 3 0 004.2 4.2"/>';
 
-  function showError(text, shake, field) {
-    msgText.textContent = text;
-    msg.classList.add('show');
-    input.classList.toggle('is-error', field !== 'name');
-    nameInput.classList.toggle('is-error', field === 'name');
-    if (shake) {
+  var REGISTER_ERRORS = {
+    NAME_NOT_IN_ROSTER: '姓名不在注册名册中，请联系管理员',
+    INVALID_REGISTRATION_CODE: '注册口令错误，请重新输入',
+    ALREADY_REGISTERED: '该账号已经注册，请直接登录或联系管理员重置密码',
+    PASSWORD_MISMATCH: '两次密码不一致，请重新输入',
+    EMPTY_NAME: '请输入名册中的真实姓名',
+    EMPTY_REGISTRATION_CODE: '请输入注册口令',
+    EMPTY_PASSWORD: '请设置密码',
+    INVALID_PASSWORD: '密码至少 6 位，不能超过 64 位',
+    ROLE_NOT_REGISTERABLE: '管理员账号请联系系统管理员设置密码',
+    REGISTRATION_DISABLED: '注册暂未开放，请联系管理员',
+    TOO_MANY_ATTEMPTS: '尝试次数过多，请稍后再试'
+  };
+
+  function showMsg(el, textEl, text, isOk, shake, fieldInputs) {
+    textEl.textContent = text;
+    el.classList.add('show');
+    el.classList.toggle('ok', !!isOk);
+    (fieldInputs || []).forEach(function (f) { f.classList.remove('is-error'); });
+    if (!isOk && shake) {
       card.classList.remove('shake');
       void card.offsetWidth;
       card.classList.add('shake');
     }
-    var target = field === 'name' ? nameInput : input;
-    target.focus();
-    if (field === 'name') target.select();
   }
 
   function clearError() {
-    msg.classList.remove('show');
-    input.classList.remove('is-error');
-    nameInput.classList.remove('is-error');
+    loginMsg.classList.remove('show', 'ok');
+    regMsg.classList.remove('show', 'ok');
+    [input, nameInput, regName, regCode, regPassword, regConfirm].forEach(function (f) {
+      f.classList.remove('is-error');
+    });
+  }
+
+  function markError(field) {
+    field.classList.add('is-error');
+    field.focus();
   }
 
   function updateEntry(entry) {
@@ -330,59 +425,108 @@
     clearError();
   }
 
+  function setMode(mode) {
+    currentMode = mode === 'register' ? 'register' : 'login';
+    var tabs = modeTabs.querySelectorAll('.entry-tab');
+    Array.prototype.forEach.call(tabs, function (tab) {
+      var active = tab.getAttribute('data-mode') === currentMode;
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    var isReg = currentMode === 'register';
+    loginForm.hidden = isReg;
+    registerForm.hidden = !isReg;
+    clearError();
+    if (isReg) {
+      sub.textContent = '仅限名册内成员首次激活：请填写姓名、注册口令并设置登录密码。';
+      regBtn.disabled = false;
+      regBtn.classList.remove('loading');
+      regBtn.querySelector('.label').textContent = '立即注册';
+      regName.value = registeredName;
+      regName.focus();
+    } else {
+      sub.textContent = visitorEnabled
+        ? '请选择入口并填写姓名：同学和老师用「用户访问」，管理员用「管理员入口」。密码由管理员分配，如需首次激活请切换「注册」。'
+        : '该站点已开启访问保护，请输入访问密码后继续。';
+      if (visitorEnabled && registeredName) nameInput.value = registeredName;
+      (visitorEnabled ? nameInput : input).focus();
+    }
+  }
+
+  function bindEye(btnId, field, iconId) {
+    var btn = document.getElementById(btnId);
+    var icon = btn && iconId ? document.getElementById(iconId) : null;
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      var visible = field.type === 'text';
+      field.type = visible ? 'password' : 'text';
+      if (icon) icon.innerHTML = visible ? EYE_OPEN : EYE_OFF;
+      btn.setAttribute('aria-label', visible ? '显示密码' : '隐藏密码');
+      btn.setAttribute('title', visible ? '显示密码' : '隐藏密码');
+      field.focus();
+    });
+  }
+
+  modeTabs.addEventListener('click', function (event) {
+    var tab = event.target.closest('.entry-tab');
+    if (tab) setMode(tab.getAttribute('data-mode'));
+  });
   entryTabs.addEventListener('click', function (event) {
     var tab = event.target.closest('.entry-tab');
     if (tab) updateEntry(tab.getAttribute('data-entry'));
   });
 
-  eye.addEventListener('click', function () {
-    var visible = input.type === 'text';
-    input.type = visible ? 'password' : 'text';
-    eyeIcon.innerHTML = visible ? EYE_OPEN : EYE_OFF;
-    eye.setAttribute('aria-label', visible ? '显示密码' : '隐藏密码');
-    eye.setAttribute('title', visible ? '显示密码' : '隐藏密码');
-    input.focus();
-  });
+  bindEye('toggleEye', input, 'eyeIcon');
+  bindEye('eyeRegCode', regCode);
+  bindEye('eyeRegPassword', regPassword);
+  bindEye('eyeRegConfirm', regConfirm);
 
-  input.addEventListener('input', clearError);
-  nameInput.addEventListener('input', clearError);
+  [input, nameInput].forEach(function (f) { f.addEventListener('input', clearError); });
+  [regName, regCode, regPassword, regConfirm].forEach(function (f) { f.addEventListener('input', clearError); });
 
-  function setLoading(on) {
+  function setLoading(btn, on, loadingText, idleText) {
     btn.disabled = on;
     btn.classList.toggle('loading', on);
-    btn.querySelector('.label').textContent = on ? '验证中…' : '进入系统';
+    btn.querySelector('.label').textContent = on ? loadingText : idleText;
   }
 
   fetch('/api/auth/status', { credentials: 'same-origin', cache: 'no-store' })
     .then(function (r) { return r.json(); })
     .then(function (data) {
       visitorEnabled = !!(data && data.visitorAuthEnabled);
-      if (!visitorEnabled) return;
-      nameField.hidden = false;
-      entryTabs.hidden = false;
-      nameInput.required = true;
-      sub.textContent = '请选择入口并填写姓名：同学和老师用「用户访问」，管理员用「管理员入口」。密码由管理员分配，请联系管理员。';
-      nameInput.focus();
+      if (data && data.registrationEnabled === false) {
+        loginHint.textContent = '密码由管理员分配，请联系管理员。';
+      }
+      modeTabs.hidden = false;
+      if (visitorEnabled) {
+        nameField.hidden = false;
+        entryTabs.hidden = false;
+        nameInput.required = true;
+      }
+      setMode('login');
     })
     .catch(function () {
       // 状态接口异常时保留原密码表单，不扩大故障影响。
+      input.focus();
     });
 
-  form.addEventListener('submit', function (e) {
+  loginForm.addEventListener('submit', function (e) {
     e.preventDefault();
     var pwd = input.value;
     var visitorName = nameInput.value.trim();
     if (visitorEnabled && !visitorName) {
-      showError('请输入名册中的姓名', true, 'name');
+      showMsg(loginMsg, loginMsgText, '请输入名册中的姓名', false, true, [input, nameInput]);
+      markError(nameInput);
       return;
     }
     if (!pwd) {
-      showError('请输入访问密码', true, 'password');
+      showMsg(loginMsg, loginMsgText, '请输入访问密码', false, true, [input, nameInput]);
+      markError(input);
       return;
     }
 
     clearError();
-    setLoading(true);
+    setLoading(loginBtn, true, '验证中…', '进入系统');
     var payload = { password: pwd };
     if (visitorEnabled) {
       payload.name = visitorName;
@@ -402,24 +546,105 @@
       })
       .then(function (res) {
         if (res.status === 200 && res.data && res.data.success) {
-          btn.querySelector('.label').textContent = '登录成功，正在进入…';
+          loginBtn.querySelector('.label').textContent = '登录成功，正在进入…';
           window.location.replace('/');
           return;
         }
-        setLoading(false);
+        setLoading(loginBtn, false, '验证中…', '进入系统');
         var text = (res.data && res.data.message) || '姓名或访问密码不正确，请重新输入';
-        var field = res.data && res.data.code === 'EMPTY_NAME' ? 'name' : 'password';
-        showError(text, true, field);
+        showMsg(loginMsg, loginMsgText, text, false, true, [input, nameInput]);
+        markError(res.data && res.data.code === 'EMPTY_NAME' ? nameInput : input);
         input.value = '';
       })
       .catch(function () {
-        setLoading(false);
-        showError('网络异常，请稍后重试', true, 'password');
+        setLoading(loginBtn, false, '验证中…', '进入系统');
+        showMsg(loginMsg, loginMsgText, '网络异常，请稍后重试', false, true, [input, nameInput]);
+        markError(input);
       });
   });
 
+  registerForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var name = regName.value.trim();
+    var code = regCode.value.trim();
+    var pwd = regPassword.value;
+    var confirm = regConfirm.value;
+
+    if (!name) {
+      showMsg(regMsg, regMsgText, REGISTER_ERRORS.EMPTY_NAME, false, true, [regName, regCode, regPassword, regConfirm]);
+      markError(regName);
+      return;
+    }
+    if (!code) {
+      showMsg(regMsg, regMsgText, REGISTER_ERRORS.EMPTY_REGISTRATION_CODE, false, true, [regName, regCode, regPassword, regConfirm]);
+      markError(regCode);
+      return;
+    }
+    if (!pwd) {
+      showMsg(regMsg, regMsgText, REGISTER_ERRORS.EMPTY_PASSWORD, false, true, [regName, regCode, regPassword, regConfirm]);
+      markError(regPassword);
+      return;
+    }
+    if (pwd !== confirm) {
+      showMsg(regMsg, regMsgText, REGISTER_ERRORS.PASSWORD_MISMATCH, false, true, [regName, regCode, regPassword, regConfirm]);
+      markError(regConfirm);
+      return;
+    }
+
+    clearError();
+    setLoading(regBtn, true, '注册中…', '立即注册');
+    // 不提交 role / isAdmin：身份完全由服务端名册决定
+    fetch('/api/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        name: name,
+        registrationCode: code,
+        password: pwd,
+        confirmPassword: confirm
+      })
+    })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (data) {
+          return { status: r.status, data: data };
+        });
+      })
+      .then(function (res) {
+        if (res.status === 200 && res.data && res.data.success) {
+          registeredName = name;
+          regCode.value = '';
+          regPassword.value = '';
+          regConfirm.value = '';
+          showMsg(regMsg, regMsgText, '注册成功！请返回登录页，用姓名和刚设置的密码登录。', true, false, [regName, regCode, regPassword, regConfirm]);
+          regBtn.disabled = false;
+          regBtn.querySelector('.label').textContent = '返回登录';
+          return;
+        }
+        setLoading(regBtn, false, '注册中…', '立即注册');
+        var codeErr = res.data && res.data.code;
+        var text = REGISTER_ERRORS[codeErr] || (res.data && res.data.message) || '注册失败，请稍后重试';
+        showMsg(regMsg, regMsgText, text, false, true, [regName, regCode, regPassword, regConfirm]);
+        var field = regCode;
+        if (codeErr === 'EMPTY_NAME' || codeErr === 'INVALID_NAME' || codeErr === 'NAME_NOT_IN_ROSTER') field = regName;
+        else if (codeErr === 'PASSWORD_MISMATCH' || codeErr === 'INVALID_PASSWORD' || codeErr === 'EMPTY_PASSWORD') field = regConfirm;
+        markError(field);
+      })
+      .catch(function () {
+        setLoading(regBtn, false, '注册中…', '立即注册');
+        showMsg(regMsg, regMsgText, '网络异常，请稍后重试', false, true, [regName, regCode, regPassword, regConfirm]);
+      });
+  });
+
+  regBtn.addEventListener('click', function (e) {
+    if (regBtn.querySelector('.label').textContent === '返回登录') {
+      e.preventDefault();
+      setMode('login');
+    }
+  });
+
   window.setTimeout(function () {
-    if (!visitorEnabled) input.focus();
+    if (!visitorEnabled && currentMode === 'login') input.focus();
   }, 60);
 })();
 </script>

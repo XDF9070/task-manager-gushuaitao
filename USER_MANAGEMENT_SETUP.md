@@ -29,11 +29,12 @@
 
 ## 2. 环境变量
 
-沿用原有变量，无需新增：
+沿用原有变量，另有一个可选的自助注册变量：
 
 - `SITE_PASSWORD`、`SESSION_SECRET`、`VISITOR_AUTH_ENABLED=1`（`TEACHER_PASSWORD` 已不再使用）
 - `ADMIN_VISITOR_NAMES`（可选，默认 `顾帅涛`）：白名单内姓名始终视为管理员
 - `SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`
+- `REGISTRATION_CODE`（可选，至少 8 位）：配置后开放名册内成员自助注册，由管理员私下发放给同学；不配置则注册接口返回 503，不影响原有登录
 
 ## 3. 部署顺序
 
@@ -99,3 +100,20 @@ node scripts/test-owner-isolation.js
 
 - 代码回退到 v8 版本即可恢复共享模式（`owner_id` 列保留无影响；新数据的 `owner_id` 会被旧代码忽略）。
 - 若要恢复全局唯一约束，需先确认没有跨用户同名数据，再重建原约束（一般不需要）。
+
+## 7. 名册内自助注册（方案 A）
+
+在 Vercel 项目环境变量中设置 `REGISTRATION_CODE`（至少 8 位，由管理员自行设定并私下告知同学，**不要写入代码或提交到仓库**）后，登录页会出现「登录 / 注册」切换。
+
+- 注册需填写：姓名、注册口令/邀请码、设置密码、确认密码。
+- 只有 `visitor_roster` 中 `enabled = true` 且 `password_hash` 为空（未激活）的姓名可以注册；角色一律由名册的 `role` 字段决定，前端传 `role` 无效；管理员账号不开放自助注册。
+- 注册成功后只写入 `password_hash`（scrypt 独立随机盐），**不自动登录**，提示返回登录页；`id` 不变，天然兼容 `owner_id` 数据隔离。
+- 接口 `POST /api/register` 位于鉴权白名单，含独立限流（默认 10 分钟错 5 次锁 15 分钟）；审计事件写入 `site_visits`（`user_updated` / `access_denied`）。
+- 未配置 `REGISTRATION_CODE` 时 `/api/auth/status` 的 `registrationEnabled` 为 `false`，注册接口返回 503 `REGISTRATION_DISABLED`。
+
+本地验证（不连接真实库）：
+
+```bash
+node scripts/test-registration.js
+node scripts/shot-register.js
+```
