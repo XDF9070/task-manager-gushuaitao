@@ -9,6 +9,8 @@
 //   3. 管理员可在「用户管理」中新增、编辑、禁用、删除用户并重置密码；
 //      为用户设置独立密码后，该用户改用独立密码登录。
 //   4. 管理员身份 = 角色为 admin，或姓名在 ADMIN_VISITOR_NAMES 中。
+//   5. 配置 REGISTRATION_CODE 后开放自助注册：名册内未激活身份凭注册码
+//      设置独立密码（scrypt 哈希），角色始终由名册决定，注册成功不自动登录。
 //
 // 原有 server.js、任务表、用户设置和相册业务不需要改动。
 // ============================================================
@@ -74,6 +76,11 @@ const ADMIN_NAMES = new Set(
     .filter(Boolean)
 );
 
+// 自助注册：全局注册码只存在于服务端环境变量，绝不返回浏览器或写入前端。
+// 至少 8 位才视为已配置；未配置时注册接口返回 503，不影响其他功能。
+const REGISTRATION_CODE = (process.env.REGISTRATION_CODE || '').trim();
+const REGISTRATION_ENABLED = AUTH_ENABLED && VISITOR_AUTH_ENABLED && REGISTRATION_CODE.length >= 8;
+
 const COOKIE_NAME = 'tm_session';
 const ANON_COOKIE_NAME = 'tm_visitor';
 const SESSION_TTL_MS = Math.max(10, Number(process.env.SESSION_TTL_HOURS) || 168) * 3600 * 1000;
@@ -130,6 +137,52 @@ const bucketTimer = setInterval(() => {
   }
 }, 60000);
 if (bucketTimer.unref) bucketTimer.unref();
+
+// 注册接口独立限流，防止暴力尝试注册码或批量占用名册账号。
+const REGISTER_MAX_FAIL = Number(process.env.REGISTER_MAX_FAIL) || 5;
+const REGISTER_WINDOW_MS = (Number(process.env.REGISTER_WINDOW_MIN) || 10) * 60000;
+const REGISTER_BLOCK_MS = (Number(process.env.REGISTER_BLOCK_MIN) || 15) * 60000;
+const registerBuckets = new Map();
+
+function registerBucketOf(key) {
+  const b = registerBuckets.get(key);
+  if (!b) return null;
+  if (b.blockedUntil && b.blockedUntil > Date.now()) return b;
+  if (Date.now() - b.firstAt > REGISTER_WINDOW_MS) {
+    registerBuckets.delete(key);
+    return null;
+  }
+  return b;
+}
+
+function registerBlockedRemainingMs(key) {
+  const b = registerBucketOf(key);
+  return b && b.blockedUntil && b.blockedUntil > Date.now() ? b.blockedUntil - Date.now() : 0;
+}
+
+function noteRegisterFailure(key) {
+  const now = Date.now();
+  let b = registerBucketOf(key);
+  if (!b) {
+    b = { count: 0, firstAt: now, blockedUntil: 0 };
+    registerBuckets.set(key, b);
+  }
+  b.count += 1;
+  if (b.count >= REGISTER_MAX_FAIL) {
+    b.blockedUntil = now + REGISTER_BLOCK_MS;
+    b.count = 0;
+    b.firstAt = now;
+  }
+}
+
+const registerBucketTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of registerBuckets) {
+    const idle = now - b.firstAt > REGISTER_WINDOW_MS && (!b.blockedUntil || b.blockedUntil < now);
+    if (idle) registerBuckets.delete(k);
+  }
+}, 60000);
+if (registerBucketTimer.unref) registerBucketTimer.unref();
 
 function safeEqualStr(a, b) {
   const ba = Buffer.from(String(a));
@@ -481,6 +534,148 @@ app.post('/api/logout', (req, res) => {
   res.json({ success: true });
 });
 
+// 自助注册：仅允许名册内尚未激活的身份凭服务端注册码设置独立密码。
+//   · 角色只从 visitor_roster 读取，绝不信任前端传来的 role / isAdmin
+//   · 成功后不自动签发会话，提示用户返回登录页
+app.post('/api/register', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!VISITOR_AUTH_ENABLED) {
+    return res.status(404).json({
+      success: false,
+      code: 'REGISTRATION_UNAVAILABLE',
+      message: '当前未启用名册注册'
+    });
+  }
+  if (!REGISTRATION_ENABLED) {
+    return res.status(503).json({
+      success: false,
+      code: 'REGISTRATION_DISABLED',
+      message: '注册暂未开放，请联系管理员'
+    });
+  }
+  if (!visitorStore.isConfigured()) {
+    return res.status(503).json({
+      success: false,
+      code: 'VISITOR_AUTH_NOT_CONFIGURED',
+      message: '服务端缺少 SUPABASE_URL 或 SUPABASE_SERVICE_ROLE_KEY 配置'
+    });
+  }
+
+  const key = clientKey(req);
+  const wait = registerBlockedRemainingMs(key);
+  if (wait > 0) {
+    res.setHeader('Retry-After', String(Math.ceil(wait / 1000)));
+    return res.status(429).json({
+      success: false,
+      code: 'TOO_MANY_ATTEMPTS',
+      message: `尝试次数过多，请 ${Math.ceil(wait / 60000)} 分钟后再试`
+    });
+  }
+
+  const body = req.body || {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const code = typeof body.registrationCode === 'string' ? body.registrationCode.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  const confirm = body.confirmPassword === undefined ? password : body.confirmPassword;
+
+  if (!name) {
+    return res.status(400).json({ success: false, code: 'EMPTY_NAME', message: '请输入姓名' });
+  }
+  if (name.length > 40) {
+    return res.status(400).json({ success: false, code: 'INVALID_NAME', message: '姓名格式不正确' });
+  }
+  if (!code) {
+    return res.status(400).json({ success: false, code: 'EMPTY_REGISTRATION_CODE', message: '请输入注册口令' });
+  }
+  if (!password) {
+    return res.status(400).json({ success: false, code: 'EMPTY_PASSWORD', message: '请设置密码' });
+  }
+  if (password !== confirm) {
+    return res.status(400).json({ success: false, code: 'PASSWORD_MISMATCH', message: '两次输入的密码不一致' });
+  }
+  const pErr = passwordProblem(password);
+  if (pErr) {
+    return res.status(400).json({ success: false, code: 'INVALID_PASSWORD', message: pErr });
+  }
+
+  if (!checkSecret(code, REGISTRATION_CODE)) {
+    noteRegisterFailure(key);
+    await recordVisit(req, res, {
+      event: 'access_denied', result: 'denied', path: '/api/register', name: '', role: null
+    });
+    return res.status(403).json({
+      success: false,
+      code: 'INVALID_REGISTRATION_CODE',
+      message: '注册口令错误，请重新输入'
+    });
+  }
+
+  let visitor = null;
+  try {
+    visitor = await visitorStore.findEnabledByName(name);
+  } catch (err) {
+    return handleVisitorStoreError(res, err);
+  }
+  if (!visitor) {
+    noteRegisterFailure(key);
+    await recordVisit(req, res, {
+      event: 'access_denied', result: 'denied', path: '/api/register', name, role: null
+    });
+    return res.status(403).json({
+      success: false,
+      code: 'NAME_NOT_IN_ROSTER',
+      message: '姓名不在注册名册中，请联系管理员'
+    });
+  }
+  if (visitor.password_hash) {
+    await recordVisit(req, res, {
+      event: 'access_denied', result: 'denied', path: '/api/register', name, visitor, role: visitor.role
+    });
+    return res.status(409).json({
+      success: false,
+      code: 'ALREADY_REGISTERED',
+      message: '该账号已经注册，请直接登录或联系管理员重置密码'
+    });
+  }
+  // 管理员身份由系统初始化或管理员分配，不开放自助注册；
+  // 学生/教师角色一律以名册为准，前端传 role 无效。
+  if (visitor.role === 'admin') {
+    await recordVisit(req, res, {
+      event: 'access_denied', result: 'denied', path: '/api/register', name, visitor, role: visitor.role
+    });
+    return res.status(403).json({
+      success: false,
+      code: 'ROLE_NOT_REGISTERABLE',
+      message: '管理员账号请联系系统管理员设置密码'
+    });
+  }
+
+  const passwordHash = await hashPassword(password);
+  let activated = null;
+  try {
+    activated = await visitorStore.activateWithPassword(name, passwordHash);
+  } catch (err) {
+    return handleVisitorStoreError(res, err);
+  }
+  if (!activated) {
+    return res.status(409).json({
+      success: false,
+      code: 'ALREADY_REGISTERED',
+      message: '该账号已经注册，请直接登录或联系管理员重置密码'
+    });
+  }
+
+  registerBuckets.delete(key);
+  await recordVisit(req, res, {
+    event: 'user_updated', result: 'success', path: '/api/register', name, visitor: activated, role: activated.role
+  });
+  return res.json({
+    success: true,
+    code: 'REGISTERED',
+    message: '注册成功，请返回登录页登录'
+  });
+});
+
 app.get('/api/auth/status', (req, res) => {
   const session = getSession(req);
   res.setHeader('Cache-Control', 'no-store');
@@ -490,12 +685,15 @@ app.get('/api/auth/status', (req, res) => {
     visitorAuthEnabled: VISITOR_AUTH_ENABLED,
     authenticated: isAuthenticated(req),
     visitor: publicVisitor(session),
-    isAdmin: isAdminRequest(req)
+    isAdmin: isAdminRequest(req),
+    registrationEnabled: REGISTRATION_ENABLED
   });
 });
 
 // 除白名单外，页面跳登录页、接口返回 401。
-const AUTH_WHITELIST = new Set(['/login', '/login.html', '/api/login', '/api/logout', '/api/auth/status']);
+const AUTH_WHITELIST = new Set([
+  '/login', '/login.html', '/api/login', '/api/logout', '/api/register', '/api/auth/status'
+]);
 app.use((req, res, next) => {
   if (!AUTH_ENABLED) return next();
   if (AUTH_WHITELIST.has(req.path)) return next();

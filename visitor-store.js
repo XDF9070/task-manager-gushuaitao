@@ -6,7 +6,7 @@
 //
 // 数据表沿用 public.visitor_roster：
 //   · role: student / teacher / admin
-//   · password_hash: 可选；为空表示使用站点默认访问密码
+//   · password_hash: 为空表示尚未激活（未设置独立密码），不可登录
 //   · last_login_at / updated_at: 最近登录与更新时间（migration-v8 新增）
 // ============================================================
 
@@ -200,6 +200,26 @@ async function updateUser(id, patch) {
   }
 }
 
+// 原子激活：仅当该启用名册身份尚未设置密码时才写入哈希，
+// 防止并发重复注册把同一名册身份绑定到不同密码。
+async function activateWithPassword(name, passwordHash) {
+  const client = requireClient();
+  try {
+    const { data, error } = await client
+      .from('visitor_roster')
+      .update({ password_hash: passwordHash, updated_at: new Date().toISOString() })
+      .eq('name', name)
+      .eq('enabled', true)
+      .is('password_hash', null)
+      .select('*')
+      .maybeSingle();
+    if (error) throw error;
+    return data || null;
+  } catch (err) {
+    throw normalizeError(err);
+  }
+}
+
 async function deleteUser(id) {
   const client = requireClient();
   try {
@@ -274,6 +294,7 @@ module.exports = {
   listUsers,
   createUser,
   updateUser,
+  activateWithPassword,
   deleteUser,
   recordVisit,
   listVisits
