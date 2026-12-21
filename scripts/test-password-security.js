@@ -7,7 +7,7 @@
      · 未设置独立密码的账号登录被拒（PASSWORD_NOT_SET）
      · 错误密码不能登录
      · 学生走管理员入口被拒（入口角色隔离）
-     · 取消 SITE_PASSWORD 回退后，公共口令无法登录任何名册账号
+     · 收紧模式（LEGACY_SITE_PASSWORD_FALLBACK=0）下，公共口令无法登录任何名册账号
      · 管理员用户管理接口仍可用（403/200 角色隔离）
    运行：node scripts/test-password-security.js
    ============================================================ */
@@ -86,7 +86,8 @@ async function main() {
     SUPABASE_SERVICE_ROLE_KEY: 'test-service-role',
     SUPABASE_ANON_KEY: '',
     SESSION_SECRET: 'test-session-secret-0123456789',
-    SITE_PASSWORD: TEST_PWD,       // 名册模式下不应再作为登录口令
+    SITE_PASSWORD: TEST_PWD,       // 收紧模式下不应再作为登录口令
+    LEGACY_SITE_PASSWORD_FALLBACK: '0',
     VISITOR_AUTH_ENABLED: '1',
     ADMIN_VISITOR_NAMES: '顾帅涛',
     AI_API_KEY: '',
@@ -126,7 +127,7 @@ async function main() {
     check('错误密码返回 401', wrong.status === 401, wrong.status);
     check('错误密码不返回 PASSWORD_NOT_SET', !(wrong.json && wrong.json.code === 'PASSWORD_NOT_SET'));
 
-    console.log('\n[D] 取消 SITE_PASSWORD 回退');
+    console.log('\n[D] 收紧模式：取消 SITE_PASSWORD 回退');
     // 名册账号都存在，且都用独立密码；SITE_PASSWORD 即使等于测试密码也不能让他们登录
     // （这里用正确密码但账号=李四无密码，验证不会走公共口令分支）
     const fallback = await login('李四', 'student', TEST_PWD);

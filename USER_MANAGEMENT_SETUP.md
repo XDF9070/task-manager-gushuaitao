@@ -35,6 +35,7 @@
 - `ADMIN_VISITOR_NAMES`（可选，默认 `顾帅涛`）：白名单内姓名始终视为管理员
 - `SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`
 - `REGISTRATION_CODE`（可选，至少 8 位）：配置后自助注册需同时输入注册口令；不配置则仅凭名册姓名自助设置密码
+- `LEGACY_SITE_PASSWORD_FALLBACK`（可选，默认 `1`）：A+C 过渡开关。`1` 时「未设独立密码」的老账号仍可用 `SITE_PASSWORD` 登录，同时开放自助注册；已设独立密码的账号永远只认独立密码。等绝大多数账号激活后设为 `0`，老账号登录即返回 `403 PASSWORD_NOT_SET`，无需改代码。
 
 ## 3. 部署顺序
 
@@ -110,12 +111,19 @@ node scripts/test-owner-isolation.js
 - 只有 `visitor_roster` 中 `enabled = true` 且 `password_hash` 为空（未激活）的姓名可以注册；角色一律由名册的 `role` 字段决定，前端传 `role` 无效；管理员账号不开放自助注册。
 - 注册成功后只写入 `password_hash`（scrypt 独立随机盐），**不自动登录**，提示返回登录页；`id` 不变，天然兼容 `owner_id` 数据隔离。
 - 接口 `POST /api/register` 位于鉴权白名单，含独立限流（默认 10 分钟错 5 次锁 15 分钟）；审计事件写入 `site_visits`（`user_updated` / `access_denied`）。
-- `/api/auth/status` 返回 `registrationEnabled` 与 `registrationCodeRequired`，前端据此决定是否显示注册口令输入框；注册码绝不返回浏览器。
+- `/api/auth/status` 返回 `registrationEnabled`、`registrationCodeRequired` 与 `legacyPasswordFallback`，前端据此决定是否显示注册口令输入框；注册码绝不返回浏览器。
 - **风险提示**：默认模式仅凭姓名激活，知道名册姓名的人可能抢先为未激活账号设密码；管理员可在「用户管理」中重置密码恢复。如需杜绝抢注，在 Vercel 配置 `REGISTRATION_CODE` 即可切换到双校验，无需改代码。
+
+### 7.1 过渡期老账号兼容与收紧
+
+- 上线初期老名册中大量账号尚未设置独立密码，默认 `LEGACY_SITE_PASSWORD_FALLBACK=1`：这些账号仍可用 `SITE_PASSWORD` 登录并自助设密码；**已设独立密码的账号（含管理员）不受公共口令影响**。
+- 老账号一旦注册成功，公共口令立即对其失效；新建用户过渡期可不填初始密码（收紧后强制填写）。
+- 待绝大多数账号完成自助激活后，在 Vercel 把 `LEGACY_SITE_PASSWORD_FALLBACK` 设为 `0` 即完成 P1 收紧（无需重新部署代码逻辑）。
 
 本地验证（不连接真实库）：
 
 ```bash
 node scripts/test-registration.js
 node scripts/shot-register.js
+node scripts/test-legacy-fallback.js
 ```
