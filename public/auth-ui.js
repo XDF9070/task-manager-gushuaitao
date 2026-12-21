@@ -6,6 +6,7 @@
  *     （普通用户即使改了参数，服务端也只会返回自己的数据）
  *   - 接口返回 401 时自动跳回登录页
  *   - 切换账号时清理上一账号的本地缓存，避免串数据
+ *   - 首页欢迎语与右上角头像按服务端会话身份动态显示
  *   - 加载每日文案与页面背景脚本
  * 注意：密码、完整名册和管理密钥均不在前端出现。
  * ============================================================ */
@@ -27,6 +28,53 @@
       try { localStorage.removeItem(k); } catch (_) {}
     });
   }
+
+  // ------------------------------------------------------------
+  // 当前登录身份：只来自服务端 /api/auth/status 的会话解析结果，
+  // 绝不从前端参数或 localStorage 推断姓名。
+  // ------------------------------------------------------------
+  var sessionUser = null; // { name, role } 或 null
+
+  function greetingByHour() {
+    var h = new Date().getHours();
+    return h < 6 ? '夜深了' : h < 11 ? '早上好' : h < 14 ? '中午好' : h < 18 ? '下午好' : '晚上好';
+  }
+
+  function currentGreeting() {
+    var el = document.getElementById('welcomeGreet');
+    var m = el && (el.textContent || '').trim().match(/^(夜深了|早上好|中午好|下午好|晚上好)/);
+    return m ? m[1] : greetingByHour();
+  }
+
+  function renderIdentity(name, role) {
+    var cleanName = typeof name === 'string' ? name.trim() : '';
+    sessionUser = cleanName ? { name: cleanName, role: role || '' } : null;
+    window.__SMARTTASK_USER__ = sessionUser;
+
+    var avatar = document.getElementById('userAvatar');
+    if (avatar) {
+      if (cleanName) {
+        avatar.title = cleanName;
+        avatar.setAttribute('aria-label', cleanName);
+        avatar.textContent = cleanName.charAt(0);
+      } else {
+        avatar.title = '当前用户';
+        avatar.setAttribute('aria-label', '当前用户');
+        avatar.textContent = '?';
+      }
+    }
+
+    var greet = document.getElementById('welcomeGreet');
+    if (greet) {
+      var g = currentGreeting();
+      greet.textContent = cleanName ? (g + '，' + cleanName + '！') : (g + '！');
+    }
+  }
+
+  // 供 app.js 的 renderDashboard 在写入时间问候后补齐姓名
+  window.refreshSmartTaskWelcome = function () {
+    renderIdentity(sessionUser && sessionUser.name, sessionUser && sessionUser.role);
+  };
 
   function readScope() {
     var v = storageGet(SCOPE_KEY);
@@ -106,6 +154,7 @@
       fetch('/api/logout', { method: 'POST', credentials: 'same-origin' })
         .catch(function () { /* 无论如何都回登录页 */ })
         .then(function () {
+          renderIdentity('', '');
           clearUserCaches();
           try { localStorage.removeItem(IDENTITY_KEY); } catch (_) {}
           window.location.replace('/login');
@@ -214,10 +263,14 @@
 
         // 同一浏览器切换账号：清掉上一个账号的缓存，避免离线兜底时串数据
         var visitor = data.visitor || null;
-        var id = visitor && visitor.name ? (visitor.name + '|' + (visitor.role || '')) : '';
+        var name = visitor && typeof visitor.name === 'string' ? visitor.name.trim() : '';
+        var id = name ? (name + '|' + (visitor.role || '')) : '';
         var prev = storageGet(IDENTITY_KEY);
-        if (prev && id && prev !== id) clearUserCaches();
+        if (prev !== id) clearUserCaches();
         if (id) storageSet(IDENTITY_KEY, id);
+
+        // 欢迎语与头像按服务端验证后的会话身份渲染
+        renderIdentity(name, visitor && visitor.role);
 
         if (!data.isAdmin) return;
 

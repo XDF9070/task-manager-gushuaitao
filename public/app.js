@@ -1070,7 +1070,9 @@
 
     const h = new Date().getHours();
     const greet = h < 6 ? '夜深了' : h < 11 ? '早上好' : h < 14 ? '中午好' : h < 18 ? '下午好' : '晚上好';
-    setText('#welcomeGreet', `${greet}，顾帅涛！`);
+    setText('#welcomeGreet', `${greet}！`);
+    // 姓名只从服务端会话身份补齐（auth-ui.js 提供），不写死、不读前端参数
+    if (typeof window.refreshSmartTaskWelcome === 'function') window.refreshSmartTaskWelcome();
     setText('.hero-sun', h < 6 || h >= 18 ? '🌙' : '☀');
 
     const sub = $('#welcomeSub');

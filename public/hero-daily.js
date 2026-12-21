@@ -1,17 +1,16 @@
 /* ============================================================
- * 首页横幅每日文案（问候称呼 / 副标题 / 右上金句）
+ * 首页横幅每日文案（副标题 / 右上金句）
  * ------------------------------------------------------------
  * 规则：按"一年中的第几天"取模。
  *   - 同一天内刷新页面文案不变（否则刷十次像随机数）
  *   - 跨天自动换一套，组合约两个月才重复
  *
- * 实现：不改 app.js，只在它写入 DOM 之后做二次改写。
- *   数字仍取自页面真实数据（今日待办 / 逾期），不会造假。
+ * 问候称呼与右上角头像由当前登录会话决定（见 auth-ui.js），
+ * 本文件不再写死或改写任何用户姓名。
+ * 数字仍取自页面真实数据（今日待办 / 逾期），不会造假。
  * ============================================================ */
 (function () {
   'use strict';
-
-  var NAMES = ['顾帅涛'];
 
   var SUBS = [
     '今天还有 %n 项待办，先啃最硬的那块。',
@@ -95,16 +94,6 @@
 
   var cache = { n: null, o: 0 };
 
-  function setGreet() {
-    var el = document.getElementById('welcomeGreet');
-    if (!el) return;
-    var txt = (el.textContent || '').trim();
-    var m = txt.match(/^(夜深了|早上好|中午好|下午好|晚上好)/);
-    if (!m) return;
-    var next = m[1] + '，' + pick(NAMES) + '！';
-    if (el.textContent !== next) el.textContent = next;
-  }
-
   function setSub() {
     var el = document.getElementById('welcomeSub');
     if (!el) return;
@@ -131,27 +120,16 @@
     if (el.textContent !== next) el.textContent = next;
   }
 
-  function setAvatar() {
-    var el = document.getElementById('userAvatar');
-    if (!el) return;
-    if (el.title !== '顾帅涛') el.title = '顾帅涛';
-    if ((el.textContent || '').trim() !== '顾') el.textContent = '顾';
-  }
-
   function applyAll() {
-    setGreet();
     setSub();
     setQuote();
-    setAvatar();
   }
 
   function start() {
     applyAll();
-    var ids = ['welcomeGreet', 'welcomeSub'];
-    for (var i = 0; i < ids.length; i++) {
-      var el = document.getElementById(ids[i]);
-      if (!el) continue;
-      new MutationObserver(applyAll).observe(el, {
+    var sub = document.getElementById('welcomeSub');
+    if (sub) {
+      new MutationObserver(applyAll).observe(sub, {
         childList: true,
         characterData: true,
         subtree: true
