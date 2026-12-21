@@ -204,7 +204,6 @@
     color: #5b6180;
     word-break: break-all;
   }
-  .pwd-hint b { color: var(--brand); font-weight: 700; letter-spacing: .3px; }
   .foot { margin-top: 20px; padding-top: 16px; border-top: 1px solid #eef0f7; text-align: center; font-size: 12px; color: #9aa0b4; line-height: 1.7; }
   .shake { animation: shake .32s cubic-bezier(.36, .07, .19, .97); }
   @keyframes shake {
@@ -265,7 +264,7 @@
       <span class="spinner"></span>
       <span class="label">进入系统</span>
     </button>
-    <p class="pwd-hint" id="pwdHint" hidden>访问密码是 <b>bnm12341234</b></p>
+    <p class="pwd-hint">密码由管理员分配，请联系管理员。</p>
   </form>
 
   <div class="foot">访问记录仅用于课程演示与访问统计。<br>任务助手 V3.0 · Powered by Supabase</div>
@@ -362,8 +361,7 @@
       nameField.hidden = false;
       entryTabs.hidden = false;
       nameInput.required = true;
-      sub.textContent = '请选择入口并填写姓名：同学和老师用「用户访问」，管理员用「管理员入口」。';
-      document.getElementById('pwdHint').hidden = false;
+      sub.textContent = '请选择入口并填写姓名：同学和老师用「用户访问」，管理员用「管理员入口」。密码由管理员分配，请联系管理员。';
       nameInput.focus();
     })
     .catch(function () {

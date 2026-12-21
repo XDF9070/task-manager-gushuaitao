@@ -44,9 +44,9 @@ const dayAgo = (n) => new Date(Date.now() - n * 86400000).toISOString();
 
 const DB = {
   visitor_roster: [
-    { id: U.admin, name: '顾帅涛', role: 'admin', class_name: '软件工程（专升本）2602班', enabled: true, password_hash: null, last_login_at: null, created_at: '2026-09-01T00:00:00.000Z', updated_at: now() },
-    { id: U.zhang, name: '张三', role: 'student', class_name: '软件工程（专升本）2602班', enabled: true, password_hash: null, last_login_at: null, created_at: '2026-09-02T00:00:00.000Z', updated_at: now() },
-    { id: U.li, name: '李四', role: 'student', class_name: '软件工程（专升本）2602班', enabled: true, password_hash: null, last_login_at: null, created_at: '2026-09-03T00:00:00.000Z', updated_at: now() }
+    { id: U.admin, name: '顾帅涛', role: 'admin', class_name: '软件工程（专升本）2602班', enabled: true, password_hash: 'scrypt$16384$8$1$c57fb6d9a187f9482f5bb762259c0c88$a32223a50cecb22d580ba2aeadd94306ee9ad18c0919545567c8ec99fd602509e73abbc8533e81865a3c5344d171b51035cefdfc9188275cb5f07741f0e2e767', last_login_at: null, created_at: '2026-09-01T00:00:00.000Z', updated_at: now() },
+    { id: U.zhang, name: '张三', role: 'student', class_name: '软件工程（专升本）2602班', enabled: true, password_hash: 'scrypt$16384$8$1$c57fb6d9a187f9482f5bb762259c0c88$a32223a50cecb22d580ba2aeadd94306ee9ad18c0919545567c8ec99fd602509e73abbc8533e81865a3c5344d171b51035cefdfc9188275cb5f07741f0e2e767', last_login_at: null, created_at: '2026-09-02T00:00:00.000Z', updated_at: now() },
+    { id: U.li, name: '李四', role: 'student', class_name: '软件工程（专升本）2602班', enabled: true, password_hash: 'scrypt$16384$8$1$c57fb6d9a187f9482f5bb762259c0c88$a32223a50cecb22d580ba2aeadd94306ee9ad18c0919545567c8ec99fd602509e73abbc8533e81865a3c5344d171b51035cefdfc9188275cb5f07741f0e2e767', last_login_at: null, created_at: '2026-09-03T00:00:00.000Z', updated_at: now() }
   ],
   site_visits: [],
   tasks: [
@@ -462,6 +462,13 @@ function handleStorage(req, res, p) {
   }
 
   return sendJSON(res, { error: 'unsupported' }, 400);
+}
+
+// 测试专用：把指定姓名的账号密码哈希置空，用来验证 PASSWORD_NOT_SET 分支。
+// 默认不设置，不影响既有 127 项数据隔离测试。
+if (process.env.MOCK_NO_PASSWORD_NAME) {
+  const target = DB.visitor_roster.find((u) => u.name === process.env.MOCK_NO_PASSWORD_NAME);
+  if (target) target.password_hash = null;
 }
 
 const server = http.createServer((req, res) => {

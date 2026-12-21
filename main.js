@@ -406,14 +406,31 @@ app.post('/api/login', async (req, res) => {
     const roleOk = !!(visitor && (entry === 'admin'
       ? visitor.role === 'admin'
       : (visitor.role === 'student' || visitor.role === 'teacher')));
-    let passwordOk = false;
 
-    if (roleOk && visitor.password_hash) {
-      // 已设置独立密码的账号：只认独立密码，站点默认口令失效
+    // 名册模式下不再回退到站点公共口令（SITE_PASSWORD）：
+    // 每个账号必须使用管理员设置的独立密码（scrypt 哈希）登录。
+    // 未设置独立密码的账号一律拒绝，并给出明确错误码，提示联系管理员。
+    if (roleOk && !visitor.password_hash) {
+      noteLoginFailure(key);
+      await recordVisit(req, res, {
+        event: 'access_denied',
+        result: 'denied',
+        path: '/login',
+        name,
+        visitor,
+        role: visitor.role
+      });
+      return res.status(403).json({
+        success: false,
+        code: 'PASSWORD_NOT_SET',
+        message: '该账号尚未设置独立密码，请联系管理员设置后再登录'
+      });
+    }
+
+    let passwordOk = false;
+    if (roleOk) {
+      // 只认独立密码（scrypt 校验，见 password.js / verifyPassword）
       passwordOk = await verifyPassword(password, visitor.password_hash);
-    } else {
-      // 未设置独立密码：沿用站点访问密码
-      passwordOk = checkSecret(password, SITE_PASSWORD);
     }
 
     if (!roleOk || !passwordOk) {
@@ -644,12 +661,18 @@ app.post('/api/admin/users', requireAdmin, async (req, res) => {
   if (!role) return res.status(400).json({ success: false, code: 'INVALID_ROLE', message: '请选择正确的角色（学生 / 教师 / 管理员）' });
   if (className.length > 60) return res.status(400).json({ success: false, code: 'INVALID_CLASS', message: '班级名称不能超过 60 个字' });
 
-  let passwordHash = null;
-  if (typeof body.password === 'string' && body.password !== '') {
-    const pErr = passwordProblem(body.password);
-    if (pErr) return res.status(400).json({ success: false, code: 'INVALID_PASSWORD', message: pErr });
-    passwordHash = await hashPassword(body.password);
+  // 名册模式下已取消公共口令回退：每个账号必须有独立密码才能登录。
+  // 新建用户强制填写初始密码，避免出现无法登录的账号。
+  if (typeof body.password !== 'string' || body.password === '') {
+    return res.status(400).json({
+      success: false,
+      code: 'PASSWORD_REQUIRED',
+      message: '请为新用户设置初始密码（至少 6 位），该账号将无法使用公共口令登录'
+    });
   }
+  const pErr = passwordProblem(body.password);
+  if (pErr) return res.status(400).json({ success: false, code: 'INVALID_PASSWORD', message: pErr });
+  const passwordHash = await hashPassword(body.password);
 
   try {
     const user = await visitorStore.createUser({ name, role, className, enabled, passwordHash });

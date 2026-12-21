@@ -134,7 +134,7 @@
     </table>
     <div class="empty" id="empty" hidden>暂时没有符合条件的用户</div>
   </section>
-  <p class="note">说明：角色分学生、教师、管理员；管理员可管理本页用户与查看访问记录。用户未设置独立密码时使用站点访问密码；设置独立密码后默认口令对该账号失效。</p>
+  <p class="note">说明：角色分学生、教师、管理员；管理员可管理本页用户与查看访问记录。每个账号必须使用管理员设置的独立密码登录，未设置独立密码的账号无法登录，忘记密码请联系管理员重置。</p>
 </main>
 
 <!-- 新增 / 编辑用户 -->
@@ -160,9 +160,9 @@
       <input id="fClass" type="text" maxlength="60" placeholder="留空则使用默认班级">
     </div>
     <div class="field" id="fPwdField">
-      <label for="fPassword">初始密码（可选）</label>
-      <input id="fPassword" type="password" maxlength="64" placeholder="留空则使用站点默认口令" autocomplete="new-password">
-      <div class="tip">设置独立密码后，该用户需用此密码登录（至少 6 位）；留空则沿用站点默认口令。</div>
+      <label for="fPassword">初始密码（必填）</label>
+      <input id="fPassword" type="password" maxlength="64" placeholder="请输入初始密码（至少 6 位）" autocomplete="new-password" required>
+      <div class="tip">每个账号都必须设置独立密码才能登录（至少 6 位）。密码仅以哈希形式存储，管理员也无法查看明文；忘记密码可为该用户重置。</div>
     </div>
     <div class="dialog-msg" id="userModalMsg"></div>
     <div class="dialog-actions">
@@ -184,7 +184,7 @@
     </div>
     <div class="dialog-msg" id="pwdModalMsg"></div>
     <div class="dialog-actions">
-      <button type="button" id="pwdClearBtn" hidden>恢复默认口令</button>
+      <button type="button" id="pwdClearBtn" hidden>清除密码（将无法登录）</button>
       <button type="button" id="pwdCancelBtn">取消</button>
       <button type="submit" class="primary" id="pwdSaveBtn">确认重置</button>
     </div>
@@ -274,7 +274,7 @@
 
       tr.appendChild(badge(roleNames[u.role] || u.role, 'role-' + (u.role || 'student')));
       tr.appendChild(cell(u.className || '—', 'muted'));
-      tr.appendChild(badge(u.hasPassword ? '独立密码' : '默认口令', u.hasPassword ? 'pwd-own' : 'pwd-default'));
+      tr.appendChild(badge(u.hasPassword ? '已设密码' : '未设密码·无法登录', u.hasPassword ? 'pwd-own' : 'pwd-default'));
       tr.appendChild(badge(u.enabled ? '已启用' : '已禁用', u.enabled ? 'enabled' : 'disabled'));
       tr.appendChild(cell(formatTime(u.lastLoginAt), 'muted'));
 
@@ -410,7 +410,8 @@
     };
     if (!id) {
       var pwd = fPassword.value;
-      if (pwd) payload.password = pwd;
+      if (!pwd) { userModalMsg.textContent = '请为新用户设置初始密码（至少 6 位）'; fPassword.focus(); return; }
+      payload.password = pwd;
     }
     if (!payload.name) { userModalMsg.textContent = '请输入姓名'; fName.focus(); return; }
 
@@ -476,13 +477,13 @@
 
   pwdClearBtn.addEventListener('click', function () {
     if (!pwdTarget) return;
-    if (!window.confirm('确定清除「' + pwdTarget.name + '」的独立密码吗？清除后该账号改用站点默认口令登录。')) return;
+    if (!window.confirm('确定清除「' + pwdTarget.name + '」的密码吗？清除后该账号将无法登录，需重新设置密码后才能使用。')) return;
     pwdClearBtn.disabled = true;
     api('/api/admin/users/' + encodeURIComponent(pwdId.value), {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clearPassword: true })
     }).then(function () {
       closePwdModal();
-      load('已恢复默认口令');
+      load('已清除密码，该账号暂时无法登录');
     }).catch(function (err) {
       pwdModalMsg.textContent = err.message || '操作失败';
     }).then(function () { pwdClearBtn.disabled = false; });
