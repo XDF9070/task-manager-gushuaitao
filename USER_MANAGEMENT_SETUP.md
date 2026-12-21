@@ -34,7 +34,7 @@
 - `SITE_PASSWORD`、`SESSION_SECRET`、`VISITOR_AUTH_ENABLED=1`（`TEACHER_PASSWORD` 已不再使用）
 - `ADMIN_VISITOR_NAMES`（可选，默认 `顾帅涛`）：白名单内姓名始终视为管理员
 - `SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`
-- `REGISTRATION_CODE`（可选，至少 8 位）：配置后开放名册内成员自助注册，由管理员私下发放给同学；不配置则注册接口返回 503，不影响原有登录
+- `REGISTRATION_CODE`（可选，至少 8 位）：配置后自助注册需同时输入注册口令；不配置则仅凭名册姓名自助设置密码
 
 ## 3. 部署顺序
 
@@ -101,15 +101,17 @@ node scripts/test-owner-isolation.js
 - 代码回退到 v8 版本即可恢复共享模式（`owner_id` 列保留无影响；新数据的 `owner_id` 会被旧代码忽略）。
 - 若要恢复全局唯一约束，需先确认没有跨用户同名数据，再重建原约束（一般不需要）。
 
-## 7. 名册内自助注册（方案 A）
+## 7. 名册内自助注册（方案 A + C）
 
-在 Vercel 项目环境变量中设置 `REGISTRATION_CODE`（至少 8 位，由管理员自行设定并私下告知同学，**不要写入代码或提交到仓库**）后，登录页会出现「登录 / 注册」切换。
+名册模式下登录页默认出现「登录 / 注册」切换，未激活的同学可自助设置独立密码。
 
-- 注册需填写：姓名、注册口令/邀请码、设置密码、确认密码。
+- **默认（不配置 `REGISTRATION_CODE`）**：注册填写姓名、设置密码、确认密码；仅校验姓名在启用名册中且尚未激活。
+- **收紧模式（配置 `REGISTRATION_CODE`，至少 8 位）**：注册表单自动多出「注册口令 / 邀请码」输入框，须同时校验该口令；口令由管理员自行设定并私下告知同学，**不要写入代码或提交到仓库**。
 - 只有 `visitor_roster` 中 `enabled = true` 且 `password_hash` 为空（未激活）的姓名可以注册；角色一律由名册的 `role` 字段决定，前端传 `role` 无效；管理员账号不开放自助注册。
 - 注册成功后只写入 `password_hash`（scrypt 独立随机盐），**不自动登录**，提示返回登录页；`id` 不变，天然兼容 `owner_id` 数据隔离。
 - 接口 `POST /api/register` 位于鉴权白名单，含独立限流（默认 10 分钟错 5 次锁 15 分钟）；审计事件写入 `site_visits`（`user_updated` / `access_denied`）。
-- 未配置 `REGISTRATION_CODE` 时 `/api/auth/status` 的 `registrationEnabled` 为 `false`，注册接口返回 503 `REGISTRATION_DISABLED`。
+- `/api/auth/status` 返回 `registrationEnabled` 与 `registrationCodeRequired`，前端据此决定是否显示注册口令输入框；注册码绝不返回浏览器。
+- **风险提示**：默认模式仅凭姓名激活，知道名册姓名的人可能抢先为未激活账号设密码；管理员可在「用户管理」中重置密码恢复。如需杜绝抢注，在 Vercel 配置 `REGISTRATION_CODE` 即可切换到双校验，无需改代码。
 
 本地验证（不连接真实库）：
 

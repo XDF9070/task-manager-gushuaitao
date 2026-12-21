@@ -24,7 +24,6 @@ const CDP_PORT = Number(process.env.REG_CDP_PORT || 9337);
 const MOCK = `http://127.0.0.1:${MOCK_PORT}`;
 const APP = `http://127.0.0.1:${APP_PORT}`;
 const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
-const TEST_REG_CODE = 'TEST-ONLY-REG-CODE-8888';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let passed = 0;
@@ -103,7 +102,7 @@ async function main() {
       SUPABASE_URL: MOCK, SUPABASE_SERVICE_ROLE_KEY: 'test-service-role', SUPABASE_ANON_KEY: '',
       SESSION_SECRET: 'test-session-secret-0123456789', SITE_PASSWORD: 'test1234',
       VISITOR_AUTH_ENABLED: '1', ADMIN_VISITOR_NAMES: '顾帅涛',
-      REGISTRATION_CODE: TEST_REG_CODE, AI_API_KEY: '', DEEPSEEK_API_KEY: ''
+      AI_API_KEY: '', DEEPSEEK_API_KEY: ''
     }), stdio: ['ignore', 'pipe', 'pipe']
   });
   app.stdout.on('data', (d) => logs.push('[app] ' + d.toString().trim()));
@@ -148,16 +147,17 @@ async function main() {
     const regState = await cdp.eval(`JSON.stringify({
       loginHidden: document.getElementById('loginForm').hidden,
       registerVisible: !document.getElementById('registerForm').hidden,
-      fields: ['regName','regCode','regPassword','regConfirm'].every(id => !!document.getElementById(id))
+      fields: ['regName','regPassword','regConfirm'].every(id => !!document.getElementById(id)),
+      regCodeHidden: document.getElementById('regCodeField').hidden
     })`);
     const rs = JSON.parse(regState);
-    check('点击「注册」切换到注册表单且四项齐全', rs.loginHidden && rs.registerVisible && rs.fields, rs);
+    check('点击「注册」切换到注册表单且姓名/密码/确认密码齐全', rs.loginHidden && rs.registerVisible && rs.fields, rs);
+    check('无码模式隐藏注册口令输入框', rs.regCodeHidden, rs);
     console.log('  截图：' + await shot(cdp, '02-register-desktop.png'));
 
     // 前端校验：两次密码不一致
     await cdp.eval(`(() => {
       document.getElementById('regName').value = '李四';
-      document.getElementById('regCode').value = 'TEST-ONLY-REG-CODE-8888';
       document.getElementById('regPassword').value = 'test1234';
       document.getElementById('regConfirm').value = 'test9999';
       document.getElementById('registerForm').dispatchEvent(new Event('submit', {cancelable:true, bubbles:true}));

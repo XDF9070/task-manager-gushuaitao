@@ -273,7 +273,7 @@
       <span class="spinner"></span>
       <span class="label">进入系统</span>
     </button>
-    <p class="pwd-hint" id="loginHint">密码由管理员分配，请联系管理员。首次使用可点击上方「注册」自助设置密码。</p>
+    <p class="pwd-hint" id="loginHint">已设置密码的账号可直接登录；首次使用请点击上方「注册」自助设置密码。</p>
   </form>
 
   <form id="registerForm" autocomplete="off" novalidate hidden>
@@ -285,7 +285,7 @@
       </div>
     </div>
 
-    <div class="field">
+    <div class="field" id="regCodeField" hidden>
       <label for="regCode">注册口令 / 邀请码</label>
       <div class="input-wrap">
         <input type="password" id="regCode" name="regCode" placeholder="请输入管理员发放的注册口令"
@@ -327,7 +327,7 @@
       <span class="spinner"></span>
       <span class="label">立即注册</span>
     </button>
-    <p class="pwd-hint">注册口令由管理员发放；一个名册身份只能注册一次，角色由系统名册确定。</p>
+    <p class="pwd-hint" id="regHint">仅限名册内成员首次激活；一个名册身份只能注册一次，角色由系统名册确定，请勿冒用他人姓名。</p>
   </form>
 
   <div class="foot">访问记录仅用于课程演示与访问统计。<br>任务助手 V3.0 · Powered by Supabase</div>
@@ -359,8 +359,11 @@
   var regMsg = document.getElementById('regMsg');
   var regMsgText = document.getElementById('regMsgText');
   var regBtn = document.getElementById('regSubmitBtn');
+  var regCodeField = document.getElementById('regCodeField');
+  var regHint = document.getElementById('regHint');
 
   var visitorEnabled = false;
+  var registrationCodeRequired = false;
   var currentEntry = 'student';
   var currentMode = 'login';
   var registeredName = '';
@@ -379,6 +382,7 @@
     INVALID_PASSWORD: '密码至少 6 位，不能超过 64 位',
     ROLE_NOT_REGISTERABLE: '管理员账号请联系系统管理员设置密码',
     REGISTRATION_DISABLED: '注册暂未开放，请联系管理员',
+    REGISTRATION_UNAVAILABLE: '当前未启用名册注册',
     TOO_MANY_ATTEMPTS: '尝试次数过多，请稍后再试'
   };
 
@@ -438,7 +442,9 @@
     registerForm.hidden = !isReg;
     clearError();
     if (isReg) {
-      sub.textContent = '仅限名册内成员首次激活：请填写姓名、注册口令并设置登录密码。';
+      sub.textContent = registrationCodeRequired
+        ? '仅限名册内成员首次激活：请填写姓名、注册口令并设置登录密码。'
+        : '仅限名册内成员首次激活：请填写自己的真实姓名并设置登录密码。';
       regBtn.disabled = false;
       regBtn.classList.remove('loading');
       regBtn.querySelector('.label').textContent = '立即注册';
@@ -446,7 +452,7 @@
       regName.focus();
     } else {
       sub.textContent = visitorEnabled
-        ? '请选择入口并填写姓名：同学和老师用「用户访问」，管理员用「管理员入口」。密码由管理员分配，如需首次激活请切换「注册」。'
+        ? '请选择入口并填写姓名：同学和老师用「用户访问」，管理员用「管理员入口」。首次使用请切换「注册」自助设置密码。'
         : '该站点已开启访问保护，请输入访问密码后继续。';
       if (visitorEnabled && registeredName) nameInput.value = registeredName;
       (visitorEnabled ? nameInput : input).focus();
@@ -494,8 +500,13 @@
     .then(function (r) { return r.json(); })
     .then(function (data) {
       visitorEnabled = !!(data && data.visitorAuthEnabled);
+      registrationCodeRequired = !!(data && data.registrationCodeRequired);
+      regCodeField.hidden = !registrationCodeRequired;
+      regCode.required = registrationCodeRequired;
       if (data && data.registrationEnabled === false) {
         loginHint.textContent = '密码由管理员分配，请联系管理员。';
+      } else if (registrationCodeRequired) {
+        regHint.textContent = '注册口令由管理员发放；一个名册身份只能注册一次，角色由系统名册确定。';
       }
       modeTabs.hidden = false;
       if (visitorEnabled) {
@@ -575,7 +586,7 @@
       markError(regName);
       return;
     }
-    if (!code) {
+    if (registrationCodeRequired && !code) {
       showMsg(regMsg, regMsgText, REGISTER_ERRORS.EMPTY_REGISTRATION_CODE, false, true, [regName, regCode, regPassword, regConfirm]);
       markError(regCode);
       return;

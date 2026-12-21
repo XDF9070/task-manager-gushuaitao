@@ -1,15 +1,15 @@
 /* ============================================================
    自助注册端到端测试（本地替身，绝不访问真实数据库）
    ------------------------------------------------------------
-   启动 scripts/owner-mock.js 与项目 main.js（名册模式 + 测试用注册码），验证：
+   启动 scripts/owner-mock.js 与两个项目 main.js 实例（有码 / 无码），验证：
+     · 默认无码模式：名册内姓名自助设密码；有码模式：姓名 + 注册码双校验
      · 名册内合法姓名注册成功、注册后可用新密码登录
      · 名册外姓名 / 错误注册码 / 重复注册 / 两次密码不一致均明确拒绝
      · 角色只由名册决定，前端伪造 role / isAdmin 无效
      · 密码 scrypt 独立随机盐，不存明文、不回传哈希或注册码
      · 注册成功不自动登录，不签发会话
      · 注册接口频率限制
-     · 未配置注册码时接口返回 503，不影响原有功能
-     · 注册后数据隔离（owner_id）与管理员接口权限保持不变
+     · 两种模式均不影响原有登录与 owner_id 数据隔离
    运行：node scripts/test-registration.js
    ============================================================ */
 'use strict';
@@ -127,7 +127,7 @@ async function main() {
   server.stdout.on('data', (d) => logs.push('[app] ' + d.toString().trim()));
   server.stderr.on('data', (d) => logs.push('[app:err] ' + d.toString().trim()));
 
-  // 第二实例：不配置 REGISTRATION_CODE，验证「未开放注册」降级
+  // 第二实例：不配置 REGISTRATION_CODE，验证「姓名自助设密码」默认模式
   const server2 = spawn(process.execPath, [path.join(ROOT, 'main.js')], {
     cwd: ROOT, env: appEnv(APP2_PORT, ''), stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -148,6 +148,7 @@ async function main() {
     const status = await req('GET', APP + '/api/auth/status');
     check('未登录可访问 /api/auth/status', status.status === 200);
     check('状态接口报告 registrationEnabled=true', status.json && status.json.registrationEnabled === true);
+    check('有码模式状态接口报告 registrationCodeRequired=true', status.json && status.json.registrationCodeRequired === true);
     check('状态接口不泄露注册码', !status.text.includes(TEST_REG_CODE));
     const loginPage = await req('GET', APP + '/login');
     check('登录页可匿名访问', loginPage.status === 200);
@@ -246,16 +247,40 @@ async function main() {
     const meta = await req('GET', APP + '/api/meta', { cookie: liLogin.cookie });
     check('注册用户 meta.dataScope 为 own', meta.json && meta.json.dataScope && meta.json.dataScope.mode === 'own', meta.json && meta.json.dataScope);
 
-    // ============ F. 未配置注册码时降级 ============
-    console.log('\n[F] 未配置注册码时的降级');
+    // ============ F. 未配置注册码时开放姓名自助注册 ============
+    console.log('\n[F] 未配置注册码时的姓名自助注册');
     const status2 = await req('GET', APP2 + '/api/auth/status');
-    check('未配置注册码时 registrationEnabled=false', status2.json && status2.json.registrationEnabled === false);
-    const reg2 = await req('POST', APP2 + '/api/register', {
-      body: { name: '王五', registrationCode: 'ANY', password: TEST_PWD, confirmPassword: TEST_PWD }
+    check('未配置注册码时 registrationEnabled=true', status2.json && status2.json.registrationEnabled === true);
+    check('未配置注册码时 registrationCodeRequired=false', status2.json && status2.json.registrationCodeRequired === false);
+    check('无码模式状态接口不泄露测试注册码', !status2.text.includes(TEST_REG_CODE));
+    const loginPage2 = await req('GET', APP2 + '/login');
+    check('无码模式登录页仍含注册切换', /data-mode="register"/.test(loginPage2.text));
+
+    // 重置李四为未激活状态，验证无码模式自助注册
+    await req('PATCH', MOCK + '/rest/v1/visitor_roster?id=eq.' + U.li, { body: { password_hash: null } });
+    const noCodeBadName = await req('POST', APP2 + '/api/register', {
+      body: { name: '王五', password: TEST_PWD, confirmPassword: TEST_PWD }
     });
-    check('未配置注册码时注册接口返回 503 REGISTRATION_DISABLED', reg2.status === 503 && reg2.json.code === 'REGISTRATION_DISABLED', reg2.json);
+    check('无码模式名册外姓名仍被拒绝', noCodeBadName.status === 403 && noCodeBadName.json.code === 'NAME_NOT_IN_ROSTER', noCodeBadName.json);
+    const noCodeMismatch = await req('POST', APP2 + '/api/register', {
+      body: { name: '李四', password: TEST_PWD, confirmPassword: 'test9999' }
+    });
+    check('无码模式两次密码不一致仍被拒绝', noCodeMismatch.status === 400 && noCodeMismatch.json.code === 'PASSWORD_MISMATCH', noCodeMismatch.json);
+    const noCodeReg = await req('POST', APP2 + '/api/register', {
+      body: { name: '李四', password: TEST_PWD, confirmPassword: TEST_PWD, role: 'admin', isAdmin: true }
+    });
+    check('无码模式名册内姓名无需注册码即可注册', noCodeReg.status === 200 && noCodeReg.json.success, noCodeReg.json);
+    check('无码模式注册响应不含密码哈希', !/scrypt\$/.test(noCodeReg.text));
+    const noCodeLogin = await login(APP2, '李四', 'student', TEST_PWD);
+    check('无码模式注册后可正常登录', noCodeLogin.status === 200 && noCodeLogin.json.success, noCodeLogin.json);
+    const noCodeStatus = await req('GET', APP2 + '/api/auth/status', { cookie: noCodeLogin.cookie });
+    check('无码模式伪造 role=admin 无效', noCodeStatus.json.visitor && noCodeStatus.json.visitor.role === 'student' && noCodeStatus.json.isAdmin === false);
+    const noCodeTasks = await req('GET', APP2 + '/api/tasks', { cookie: noCodeLogin.cookie });
+    const noCodeTitles = ((noCodeTasks.json && noCodeTasks.json.data) || []).map((t) => t.title);
+    check('无码模式注册后仍受 owner_id 数据隔离',
+      noCodeTitles.includes('李四的任务C') && !noCodeTitles.includes('管理员的任务A') && !noCodeTitles.includes('张三的任务B'), noCodeTitles);
     const login2 = await login(APP2, '顾帅涛', 'admin', TEST_PWD);
-    check('未配置注册码不影响原有登录', login2.status === 200 && login2.json.success);
+    check('无码模式不影响原有管理员登录', login2.status === 200 && login2.json.success);
 
     // ============ G. 未激活管理员名册行的角色保护 ============
     console.log('\n[G] 未激活管理员名册行的角色保护');

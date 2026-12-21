@@ -9,8 +9,9 @@
 //   3. 管理员可在「用户管理」中新增、编辑、禁用、删除用户并重置密码；
 //      为用户设置独立密码后，该用户改用独立密码登录。
 //   4. 管理员身份 = 角色为 admin，或姓名在 ADMIN_VISITOR_NAMES 中。
-//   5. 配置 REGISTRATION_CODE 后开放自助注册：名册内未激活身份凭注册码
-//      设置独立密码（scrypt 哈希），角色始终由名册决定，注册成功不自动登录。
+//   5. 开放自助注册：名册内未激活身份凭姓名自助设置独立密码（scrypt 哈希），
+//      角色始终由名册决定；若配置 REGISTRATION_CODE 则须同时提供注册码，
+//      注册成功不自动登录。
 //
 // 原有 server.js、任务表、用户设置和相册业务不需要改动。
 // ============================================================
@@ -76,10 +77,13 @@ const ADMIN_NAMES = new Set(
     .filter(Boolean)
 );
 
-// 自助注册：全局注册码只存在于服务端环境变量，绝不返回浏览器或写入前端。
-// 至少 8 位才视为已配置；未配置时注册接口返回 503，不影响其他功能。
+// 自助注册：名册内未激活身份可自助设置独立密码（角色只由名册决定）。
+// REGISTRATION_CODE 为可选的服务端二次校验，只存在于环境变量，绝不返回浏览器：
+//   · 未配置：仅凭名册姓名自助激活
+//   · 已配置（至少 8 位）：姓名 + 注册码双校验
 const REGISTRATION_CODE = (process.env.REGISTRATION_CODE || '').trim();
-const REGISTRATION_ENABLED = AUTH_ENABLED && VISITOR_AUTH_ENABLED && REGISTRATION_CODE.length >= 8;
+const REGISTRATION_CODE_REQUIRED = REGISTRATION_CODE.length >= 8;
+const REGISTRATION_ENABLED = AUTH_ENABLED && VISITOR_AUTH_ENABLED;
 
 const COOKIE_NAME = 'tm_session';
 const ANON_COOKIE_NAME = 'tm_visitor';
@@ -534,23 +538,17 @@ app.post('/api/logout', (req, res) => {
   res.json({ success: true });
 });
 
-// 自助注册：仅允许名册内尚未激活的身份凭服务端注册码设置独立密码。
+// 自助注册：仅允许名册内尚未激活的身份自助设置独立密码。
+//   · 若配置了 REGISTRATION_CODE，则须同时提供正确注册码
 //   · 角色只从 visitor_roster 读取，绝不信任前端传来的 role / isAdmin
 //   · 成功后不自动签发会话，提示用户返回登录页
 app.post('/api/register', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  if (!VISITOR_AUTH_ENABLED) {
+  if (!REGISTRATION_ENABLED) {
     return res.status(404).json({
       success: false,
       code: 'REGISTRATION_UNAVAILABLE',
       message: '当前未启用名册注册'
-    });
-  }
-  if (!REGISTRATION_ENABLED) {
-    return res.status(503).json({
-      success: false,
-      code: 'REGISTRATION_DISABLED',
-      message: '注册暂未开放，请联系管理员'
     });
   }
   if (!visitorStore.isConfigured()) {
@@ -584,7 +582,7 @@ app.post('/api/register', async (req, res) => {
   if (name.length > 40) {
     return res.status(400).json({ success: false, code: 'INVALID_NAME', message: '姓名格式不正确' });
   }
-  if (!code) {
+  if (REGISTRATION_CODE_REQUIRED && !code) {
     return res.status(400).json({ success: false, code: 'EMPTY_REGISTRATION_CODE', message: '请输入注册口令' });
   }
   if (!password) {
@@ -598,7 +596,7 @@ app.post('/api/register', async (req, res) => {
     return res.status(400).json({ success: false, code: 'INVALID_PASSWORD', message: pErr });
   }
 
-  if (!checkSecret(code, REGISTRATION_CODE)) {
+  if (REGISTRATION_CODE_REQUIRED && !checkSecret(code, REGISTRATION_CODE)) {
     noteRegisterFailure(key);
     await recordVisit(req, res, {
       event: 'access_denied', result: 'denied', path: '/api/register', name: '', role: null
@@ -686,7 +684,8 @@ app.get('/api/auth/status', (req, res) => {
     authenticated: isAuthenticated(req),
     visitor: publicVisitor(session),
     isAdmin: isAdminRequest(req),
-    registrationEnabled: REGISTRATION_ENABLED
+    registrationEnabled: REGISTRATION_ENABLED,
+    registrationCodeRequired: REGISTRATION_CODE_REQUIRED
   });
 });
 
