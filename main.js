@@ -490,7 +490,9 @@ app.post('/api/login', async (req, res) => {
       return res.status(403).json({
         success: false,
         code: 'PASSWORD_NOT_SET',
-        message: '该账号尚未设置独立密码，请联系管理员设置后再登录'
+        message: REGISTRATION_ENABLED
+          ? '该账号尚未设置密码，请在登录页点击「注册」用姓名自助设置密码后再登录'
+          : '该账号尚未设置独立密码，请联系管理员设置后再登录'
       });
     }
 

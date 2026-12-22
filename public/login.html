@@ -363,6 +363,7 @@
   var regHint = document.getElementById('regHint');
 
   var visitorEnabled = false;
+  var registrationEnabled = true;
   var registrationCodeRequired = false;
   var currentEntry = 'student';
   var currentMode = 'login';
@@ -500,6 +501,7 @@
     .then(function (r) { return r.json(); })
     .then(function (data) {
       visitorEnabled = !!(data && data.visitorAuthEnabled);
+      registrationEnabled = !(data && data.registrationEnabled === false);
       registrationCodeRequired = !!(data && data.registrationCodeRequired);
       regCodeField.hidden = !registrationCodeRequired;
       regCode.required = registrationCodeRequired;
@@ -566,6 +568,12 @@
         showMsg(loginMsg, loginMsgText, text, false, true, [input, nameInput]);
         markError(res.data && res.data.code === 'EMPTY_NAME' ? nameInput : input);
         input.value = '';
+        // 收紧模式下未设密码的账号：引导到「注册」自助设置密码，并带入姓名。
+        if (res.data && res.data.code === 'PASSWORD_NOT_SET' && registrationEnabled) {
+          registeredName = visitorName;
+          setMode('register');
+          showMsg(regMsg, regMsgText, '请先设置自己的登录密码，设置完成后即可登录。', false, false);
+        }
       })
       .catch(function () {
         setLoading(loginBtn, false, '验证中…', '进入系统');

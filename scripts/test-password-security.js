@@ -119,7 +119,7 @@ async function main() {
     const noPwd = await login('李四', 'student');
     check('未设置密码账号登录被拒（403）', noPwd.status === 403, noPwd.status);
     check('返回错误码 PASSWORD_NOT_SET', noPwd.json && noPwd.json.code === 'PASSWORD_NOT_SET', noPwd.json && noPwd.json.code);
-    check('提示联系管理员设置密码', !!(noPwd.json && /管理员/.test(noPwd.json.message)), noPwd.json && noPwd.json.message);
+    check('提示引导自助注册设置密码', !!(noPwd.json && /注册/.test(noPwd.json.message)), noPwd.json && noPwd.json.message);
     check('未设置密码账号拿不到会话 cookie', !cookieFrom(noPwd));
 
     console.log('\n[C] 错误密码不能登录');

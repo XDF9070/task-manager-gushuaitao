@@ -188,6 +188,7 @@ async function main() {
     const liStrict = await login(APP2, '李四', 'student', LEGACY_PWD);
     check('未设密码账号被拒 403', liStrict.status === 403, liStrict.status);
     check('返回 PASSWORD_NOT_SET', !!(liStrict.json && liStrict.json.code === 'PASSWORD_NOT_SET'), liStrict.json && liStrict.json.code);
+    check('提示引导去注册自助设密码', !!(liStrict.json && /注册/.test(liStrict.json.message || '')), liStrict.json && liStrict.json.message);
     const adminStrict = await login(APP2, '顾帅涛', 'admin', TEST_PWD);
     check('已设密码管理员仍可登录', adminStrict.status === 200 && !!cookieFrom(adminStrict), adminStrict.status);
     if (cookieFrom(adminStrict)) {
