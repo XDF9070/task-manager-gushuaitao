@@ -700,9 +700,13 @@ app.get('/api/auth/status', (req, res) => {
 const AUTH_WHITELIST = new Set([
   '/login', '/login.html', '/api/login', '/api/logout', '/api/register', '/api/auth/status'
 ]);
+// 公开静态资源（图标/样式/脚本/字体）不参与登录拦截：
+// 登录页本身需要这些文件才能正常渲染，favicon 也会由浏览器在未登录时请求。
+const PUBLIC_STATIC_RE = /\.(png|jpe?g|gif|webp|svg|ico|css|js|woff2?|ttf|map)$/i;
 app.use((req, res, next) => {
   if (!AUTH_ENABLED) return next();
   if (AUTH_WHITELIST.has(req.path)) return next();
+  if (PUBLIC_STATIC_RE.test(req.path)) return next();
   if (isAuthenticated(req)) return next();
 
   if (req.path.startsWith('/api/')) {
