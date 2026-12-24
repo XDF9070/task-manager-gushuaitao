@@ -8,6 +8,7 @@
 <link rel="icon" type="image/png" href="/task-icon.png">
 <link rel="stylesheet" href="styles.css">
 <link rel="stylesheet" href="fitness.css">
+<link rel="stylesheet" href="buddy-space.css">
 </head>
 <body>
 
@@ -58,6 +59,8 @@
   <symbol id="i-robot" viewBox="0 0 24 24"><rect x="4" y="7.5" width="16" height="12" rx="4"></rect><circle cx="9.2" cy="13.2" r="1.4" fill="currentColor" stroke="none"></circle><circle cx="14.8" cy="13.2" r="1.4" fill="currentColor" stroke="none"></circle><path d="M12 3.5v4M9.5 17.2h5"></path><path d="M2.5 12v3M21.5 12v3"></path></symbol>
   <symbol id="i-body" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="4"></rect><path d="M7.6 11.2a4.8 4.8 0 018.8 0"></path><path d="M12 11.2l2.3 2.6"></path><path d="M8 16.2h8"></path></symbol>
   <symbol id="i-dumbbell" viewBox="0 0 24 24"><path d="M6.6 7v10M17.4 7v10M3.6 9.4v5.2M20.4 9.4v5.2M6.6 12h10.8"></path></symbol>
+  <symbol id="i-buddy" viewBox="0 0 24 24"><path d="M4 5.5h10.5A2.5 2.5 0 0117 8v4a2.5 2.5 0 01-2.5 2.5H9.5L6.5 17v-2.5H4A2.5 2.5 0 011.5 12V8A2.5 2.5 0 014 5.5z"></path><path d="M19 9.5h1.5A2.5 2.5 0 0123 12v3a2.5 2.5 0 01-2.5 2.5H20v2.2l-2.6-2.2h-4.9"></path></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.4-7.5-10A4.4 4.4 0 0112 7.4a4.4 4.4 0 017.5 3.1c0 5.6-7.5 10-7.5 10z"></path></symbol>
 </svg>
 
 <div id="app">
@@ -87,6 +90,10 @@
       <div class="nav-divider"></div>
       <div class="nav-group-title">运动健康</div>
       <button class="nav-item" data-nav="fitness"><svg class="icon c-green"><use href="#i-dumbbell"/></svg><span>健身中心</span></button>
+
+      <div class="nav-divider"></div>
+      <div class="nav-group-title">学习陪伴</div>
+      <button class="nav-item nav-demo" data-nav="buddy"><svg class="icon c-orange"><use href="#i-buddy"/></svg><span>伴学空间（Demo）</span></button>
 
       <div class="nav-divider"></div>
       <div class="nav-group-title">更多</div>
@@ -320,6 +327,15 @@
     <!-- ========== 今日任务 ========== -->
     <section class="view" id="viewToday" hidden>
       <div class="today-summary" id="todaySummary"></div>
+      <div class="card checkin-card" id="todayCheckinCard">
+        <div class="card-head"><h3>今日待打卡</h3><span class="card-sub" id="todayCheckinSub"></span></div>
+        <ul class="task-list" id="todayCheckinList"></ul>
+        <div class="empty-state" id="todayCheckinEmpty" hidden>
+          <svg class="icon empty-icon"><use href="#i-repeat"/></svg>
+          <h3>今天没有需要打卡的重复任务</h3>
+          <p>每天 / 每周 / 每月重复的任务会在这里按最新周期出现。</p>
+        </div>
+      </div>
       <div class="card">
         <div class="card-head"><h3>今日待办</h3><span class="card-sub" id="todayDueSub"></span></div>
         <ul class="task-list" id="todayDueList"></ul>
@@ -330,7 +346,13 @@
         </div>
       </div>
       <div class="card">
-        <div class="card-head"><h3>已逾期</h3><span class="card-sub">建议优先处理</span></div>
+        <div class="card-head">
+          <h3>已逾期</h3>
+          <div class="card-head-right">
+            <span class="card-sub" id="todayOverdueSub">建议优先处理</span>
+            <button class="btn-secondary btn-xs" id="btnPostponeOverdue" type="button" hidden>一键顺延到今天</button>
+          </div>
+        </div>
         <ul class="task-list" id="todayOverdueList"></ul>
         <div class="empty-state" id="todayOverdueEmpty" hidden>
           <svg class="icon empty-icon"><use href="#i-check-circle"/></svg>
@@ -750,6 +772,9 @@
     <!-- ========== 健身中心（Keep 模式） ========== -->
     <section class="view" id="viewFitness" hidden></section>
 
+    <!-- ========== 伴学空间（Demo）· 纯本地演示，由 buddy-space.js 挂载 ========== -->
+    <section class="view" id="viewBuddy" hidden></section>
+
     <section class="view" id="viewSettings" hidden>
       <div class="settings-container">
         <div class="card">
@@ -1064,6 +1089,7 @@
 <div class="toast-wrap" id="toastWrap"></div>
 
 <script src="fitness.js"></script>
+  <script src="buddy-space.js"></script>
   <script src="/auth-ui.js"></script>
   <script src="app.js"></script>
 </body>

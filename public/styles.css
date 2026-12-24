@@ -275,6 +275,14 @@ body {
   color: var(--text-2);
 }
 
+/* 伴学空间（Demo）入口：文案不换行 */
+.nav-item.nav-demo span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
 /* 导航图标配色 */
 .c-indigo { color: #7c6cf0; }
 .c-blue   { color: #5b8def; }
@@ -4669,3 +4677,111 @@ body::before {
 .plan-actions { display: flex; gap: 8px; margin-top: 11px; }
 .plan-actions .btn-primary,
 .plan-actions .btn-secondary { padding: 7px 14px; font-size: 13px; }
+
+/* ============================================================
+   任务体验优化（v10 第 1~2 步）
+   · 顶栏 / 标签 / 统计文案不换行，窄屏按断点收起次要元素
+   · 今日待打卡、一键顺延按钮、计划页分组头按钮
+   ============================================================ */
+
+/* ---------- 顶栏不换行 ---------- */
+.topbar { min-width: 0; flex-wrap: nowrap; }
+.topbar-title { min-width: 0; flex: 0 1 auto; }
+.topbar-title h1,
+.topbar-date { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-search { min-width: 0; }
+.topbar-actions { flex-wrap: nowrap; flex-shrink: 0; white-space: nowrap; }
+#btnAddTop,
+.topbar-actions .icon-btn,
+.topbar-avatar { flex-shrink: 0; }
+#btnAddTop,
+#btnAddTop span { white-space: nowrap; }
+.btn-primary, .btn-secondary, .seg-btn, .task-mini-btn, .btn-xs { white-space: nowrap; }
+
+/* ---------- 任务卡片标签：不换行、不收缩，标题让出空间 ---------- */
+.task .pri,
+.task .cat-pill,
+.task .repeat-tag,
+.task .done-tag,
+.task .due,
+.task .sub-progress { white-space: nowrap; flex-shrink: 0; }
+.task-title { min-width: 0; }
+
+/* ---------- 统计文案：不折行，超出省略 ---------- */
+.summary-card { min-width: 0; }
+.summary-card .summary-label,
+.summary-card .summary-value,
+.tile-label, .tile-value, .tile-delta,
+.card-sub, .plan-badge { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat-tile, .tile-body { min-width: 0; }
+.today-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+/* ---------- 卡片头按钮 / 小按钮 ---------- */
+.card-head-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.btn-xs { padding: 4px 10px; font-size: 12px; border-radius: 8px; line-height: 1.4; }
+.btn-xs:disabled { opacity: 0.55; cursor: not-allowed; }
+.card-head-right .btn-xs { flex-shrink: 0; }
+.plan-group-head .btn-xs { margin-left: auto; }
+
+/* ---------- 今日待打卡 ---------- */
+.checkin-card { border-left: 3px solid var(--primary); }
+.task.checkin .due { color: var(--primary); font-weight: 600; }
+.task .task-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.6;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text-2);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.16s;
+}
+.task .task-mini-btn:hover { color: var(--primary); border-color: var(--primary-light); background: var(--primary-soft); }
+
+/* ---------- 响应式断点 ---------- */
+@media (max-width: 1280px) {
+  .topbar { gap: 10px; padding: 12px 20px; }
+  .topbar-date { display: none; }
+  .topbar-search { max-width: 240px; }
+  .topbar-actions { gap: 6px; }
+  #btnAddTop { padding: 8px 12px; font-size: 13px; }
+}
+@media (max-width: 1120px) {
+  .topbar-title { display: none; }
+  .topbar-search { max-width: 200px; }
+  #themeSwitch { display: none; }
+  .task { flex-wrap: wrap; row-gap: 6px; }
+}
+@media (max-width: 960px) {
+  .topbar { padding: 10px 14px; gap: 8px; }
+  .topbar-search { flex: 1 1 120px; min-width: 90px; padding: 8px 10px; }
+  .topbar-actions { gap: 4px; }
+  #btnAddTop { padding: 8px; }
+  #btnAddTop span { display: none; }
+}
+@media (max-width: 768px) {
+  .today-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card-head { flex-wrap: wrap; gap: 8px; }
+  .card-head-right { flex-wrap: wrap; }
+}
+/* 手机窄屏：顶栏只保留核心操作，管理员入口在管理页内仍可访问 */
+@media (max-width: 640px) {
+  .topbar #btnUserManage,
+  .topbar #btnVisitLogs { display: none; }
+  .owner-scope-btn { max-width: 84px; }
+}
+@media (max-width: 560px) {
+  .topbar-search { display: none; }
+  .topbar-actions { margin-left: auto; }
+}

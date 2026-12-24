@@ -77,6 +77,7 @@
     album: '我的相册',
     body: '身体数据',
     fitness: '健身中心',
+    buddy: '伴学空间（Demo）',
     settings: '个性化设置',
     ai: 'AI 任务助手'
   };
@@ -210,8 +211,14 @@
     return `${Number(m)}月${Number(d)}日`;
   }
 
-  const isOverdue = (t) => !t.completed && !!t.due_date && t.due_date < todayStr();
+  const isRecurring = (t) => !!(t.repeat_type && t.repeat_type !== 'none');
+  // 已逾期只算一次性任务：重复任务按周期打卡，不再堆到逾期区
+  const isOverdue = (t) => !t.completed && !isRecurring(t) && !!t.due_date && t.due_date < todayStr();
+  // 今日待打卡：未完成、重复任务、截止日 <= 今天（逾期后按今天这一周期显示）
+  const isRecurringDue = (t) => !t.completed && isRecurring(t) && !!t.due_date && t.due_date <= todayStr();
   const isToday = (t) => t.due_date === todayStr();
+  // 今天需要处理的未完成任务：今天到期的一次性任务 + 今天待打卡的重复任务
+  const isTodayActive = (t) => !t.completed && (isToday(t) || isRecurringDue(t));
 
   function relTime(iso) {
     if (!iso) return '';
@@ -419,7 +426,7 @@
       doneToday: all.filter((t) => t.completed && isoDay(t.completed_at || t.created_at) === today).length,
       createdToday: all.filter((t) => isoDay(t.created_at) === today).length,
       overdue: all.filter(isOverdue).length,
-      todayTasks: all.filter((t) => !t.completed && isToday(t)).length
+      todayTasks: all.filter(isTodayActive).length
     };
   }
 
@@ -974,7 +981,7 @@
   // ============================================================
   // 视图切换
   // ============================================================
-  const VIEW_KEYS = ['dashboard', 'today', 'calendar', 'tasks', 'plan', 'pomodoro', 'analytics', 'categories', 'album', 'body', 'fitness', 'settings', 'ai'];
+  const VIEW_KEYS = ['dashboard', 'today', 'calendar', 'tasks', 'plan', 'pomodoro', 'analytics', 'categories', 'album', 'body', 'fitness', 'buddy', 'settings', 'ai'];
 
   /* 刷新后回到上次停留的页面（存储不可用时自动回落首页，不报错） */
   function restoreView() {
@@ -1002,7 +1009,7 @@
       tasks: 'viewTasks', plan: 'viewPlan', pomodoro: 'viewPomodoro',
       analytics: 'viewAnalytics', categories: 'viewCategories',
       settings: 'viewSettings', ai: 'viewAI', album: 'viewAlbum', body: 'viewBody',
-      fitness: 'viewFitness'
+      fitness: 'viewFitness', buddy: 'viewBuddy'
     };
     Object.entries(map).forEach(([k, id]) => {
       const el = document.getElementById(id);
@@ -1033,6 +1040,7 @@
     else if (v === 'album') loadAlbumData();
     else if (v === 'body') loadBodyData();
     else if (v === 'fitness') { if (window.FitnessCenter) window.FitnessCenter.open(); }
+    else if (v === 'buddy') { if (window.BuddySpace) window.BuddySpace.open(); }
     else if (v === 'settings') renderSettings();
     else if (v === 'ai') scheduleAIVerify();
     updateNavBadges();
@@ -1041,7 +1049,7 @@
   function updateNavBadges() {
     const badge = $('#todayBadge');
     if (!badge) return;
-    const n = state.tasks.filter((t) => !t.completed && isToday(t)).length;
+    const n = state.tasks.filter(isTodayActive).length;
     badge.textContent = n;
     badge.style.display = n > 0 ? '' : 'none';
   }
@@ -2010,10 +2018,11 @@
   // ============================================================
   function renderTodayView() {
     const all = state.tasks;
-    const dueToday = sortTasks(all.filter((t) => !t.completed && isToday(t)));
+    const dueToday = sortTasks(all.filter((t) => !t.completed && !isRecurring(t) && isToday(t)));
     const overdue = sortTasks(all.filter(isOverdue));
+    const checkins = sortTasks(all.filter(isRecurringDue));
     const doneToday = all.filter((t) => t.completed && isoDay(t.completed_at || t.created_at) === todayStr());
-    const totalDue = dueToday.length + overdue.length + doneToday.length;
+    const totalDue = dueToday.length + overdue.length + checkins.length + doneToday.length;
     const rate = totalDue ? Math.round((doneToday.length / totalDue) * 100) : 0;
 
     $('#todaySummary').innerHTML = `
@@ -2034,15 +2043,41 @@
         <div class="summary-value">${rate}%</div>
       </div>`;
 
+    fillList('#todayCheckinList', '#todayCheckinEmpty', checkins, { checkin: true });
     fillList('#todayDueList', '#todayDueEmpty', dueToday);
     fillList('#todayOverdueList', '#todayOverdueEmpty', overdue);
     fillList('#todayDoneList', '#todayDoneEmpty', doneToday);
 
+    $('#todayCheckinSub').textContent = checkins.length
+      ? `${checkins.length} 项 · 打卡后排到下一周期`
+      : '无';
     $('#todayDueSub').textContent = `${dueToday.length} 项`;
+    $('#todayOverdueSub').textContent = `${overdue.length} 项 · 建议优先处理`;
     $('#todayDoneSub').textContent = `${doneToday.length} 项`;
+    const postponeBtn = $('#btnPostponeOverdue');
+    if (postponeBtn) postponeBtn.hidden = !overdue.length;
   }
 
-  function fillList(listSel, emptySel, items) {
+  // 批量 / 单条顺延逾期任务到今天（后端只接受未完成、非重复、确实逾期的任务）
+  async function postponeTasks(ids) {
+    const list = (Array.isArray(ids) ? ids : [ids])
+      .map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!list.length) {
+      toast('没有需要顺延的逾期任务', 'warn');
+      return;
+    }
+    try {
+      const json = await postJSON('/api/tasks/postpone', { ids: list });
+      const n = (json.data && json.data.updated) || 0;
+      toast(n ? `已将 ${n} 个任务顺延到今天` : '没有可顺延的逾期任务', n ? 'ok' : 'warn');
+      await loadTasks(true);
+      renderCurrentView();
+    } catch (err) {
+      toast('顺延失败：' + err.message, 'err');
+    }
+  }
+
+  function fillList(listSel, emptySel, items, opts) {
     const ul = $(listSel);
     const empty = $(emptySel);
     if (!ul || !empty) return;
@@ -2052,30 +2087,35 @@
       return;
     }
     empty.hidden = true;
-    ul.innerHTML = items.map(taskRow).join('');
+    ul.innerHTML = items.map((t) => taskRow(t, opts)).join('');
   }
 
   // ============================================================
   // 任务行（列表复用）
+  //   opts.checkin = true 时表示「今日待打卡」：不显示逾期红色，
+  //   截止位置统一显示“今日打卡”，完成后由后端生成下一周期
   // ============================================================
-  function taskRow(t) {
+  function taskRow(t, opts) {
+    opts = (opts && typeof opts === 'object') ? opts : {};
+    const checkin = !!opts.checkin;
     const cat = t.category || '未分类';
     const color = t.category ? catColor(t.category) : '#94a3b8';
-    const overdue = isOverdue(t);
+    const overdue = !checkin && isOverdue(t);
     const repeat = t.repeat_type && t.repeat_type !== 'none'
       ? `<span class="repeat-tag">${icon('repeat')}${REPEAT_LABEL[t.repeat_type]}</span>` : '';
     const sub = t.subtask_total
       ? `<span class="sub-progress">${icon('subtask')}${t.subtask_done}/${t.subtask_total}</span>` : '';
 
     return `
-      <li class="task ${t.completed ? 'done' : ''} ${overdue ? 'overdue' : ''}" data-id="${t.id}">
+      <li class="task ${t.completed ? 'done' : ''} ${overdue ? 'overdue' : ''} ${checkin ? 'checkin' : ''}" data-id="${t.id}">
         <button class="task-check" data-act="toggle" aria-label="${t.completed ? '标记未完成' : '标记完成'}">${icon('check')}</button>
         <span class="pri ${esc(t.priority)}">${esc(t.priority)}</span>
         <span class="task-title" data-act="open">${esc(t.title)}</span>
         <span class="cat-pill" style="background:${color}18;color:${color}">${esc(cat)}</span>
         ${repeat}
         ${sub}
-        <span class="due ${isToday(t) ? 'today' : ''}">${icon('calendar')}${dueLabel(t)}</span>
+        <span class="due ${isToday(t) || checkin ? 'today' : ''}">${icon('calendar')}${checkin ? '今日打卡' : dueLabel(t)}</span>
+        ${overdue ? '<button class="task-mini-btn" data-act="postpone" type="button" title="把截止日期顺延到今天">顺延</button>' : ''}
         ${t.completed ? '<span class="done-tag">已完成</span>' : ''}
         <span class="task-acts">
           <button class="icon-btn" data-act="edit" aria-label="编辑">${icon('edit')}</button>
@@ -2406,8 +2446,9 @@
     let html = '';
     if (overdue.length) {
       html += `<div class="plan-group overdue">
-        <div class="plan-group-head"><h4>已逾期</h4><span class="plan-date">先处理这些</span><span class="plan-badge">${overdue.length} 项</span></div>
-        <ul class="task-list">${overdue.map(taskRow).join('')}</ul>
+        <div class="plan-group-head"><h4>已逾期</h4><span class="plan-date">先处理这些</span><span class="plan-badge">${overdue.length} 项</span>
+          <button class="btn-secondary btn-xs" type="button" data-postpone-overdue>一键顺延到今天</button></div>
+        <ul class="task-list">${overdue.map((t) => taskRow(t)).join('')}</ul>
       </div>`;
     }
     keys.forEach((k) => {
@@ -3728,12 +3769,12 @@
     if (!state.remind) return;
     const today = todayStr();
     if (localStorage.getItem(LS.lastRemind) === today) return;
-    const dueToday = state.tasks.filter((t) => !t.completed && isToday(t)).length;
+    const dueToday = state.tasks.filter(isTodayActive).length;
     const overdue = state.tasks.filter(isOverdue).length;
     if (!dueToday && !overdue) return;
     localStorage.setItem(LS.lastRemind, today);
     const parts = [];
-    if (dueToday) parts.push(`${dueToday} 个任务今天到期`);
+    if (dueToday) parts.push(`${dueToday} 个任务今天待处理`);
     if (overdue) parts.push(`${overdue} 个任务已逾期`);
     setTimeout(() => toast(`提醒：${parts.join('，')}`, 'warn'), 800);
   }
@@ -3756,6 +3797,15 @@
 
     // 新建
     $('#btnAddTop')?.addEventListener('click', () => openTaskModal(null));
+
+    // 一键顺延逾期任务到今天（今日页 / 计划页）
+    const postponeAllOverdue = () => {
+      postponeTasks(state.tasks.filter(isOverdue).map((t) => t.id));
+    };
+    $('#btnPostponeOverdue')?.addEventListener('click', postponeAllOverdue);
+    $('#planBody')?.addEventListener('click', (e) => {
+      if (e.target.closest('[data-postpone-overdue]')) postponeAllOverdue();
+    });
 
     // 首页快捷入口
     $$('[data-goto]').forEach((b) => b.addEventListener('click', () => setView(b.dataset.goto)));
@@ -3865,7 +3915,7 @@
     // 通知与头像
     $('#notifyBtn')?.addEventListener('click', () => {
       const overdue = state.tasks.filter(isOverdue).length;
-      const dueToday = state.tasks.filter((t) => !t.completed && isToday(t)).length;
+      const dueToday = state.tasks.filter(isTodayActive).length;
       if (!overdue && !dueToday) { toast('暂无待处理提醒'); return; }
       setView('today');
     });
@@ -3938,6 +3988,7 @@
       if (act === 'edit') openTaskModal(task);
       if (act === 'del') removeTask(task);
       if (act === 'open') openDetail(task.id);
+      if (act === 'postpone') postponeTasks([task.id]);
     });
 
     // 分页

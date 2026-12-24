@@ -501,6 +501,67 @@ app.post('/api/tasks', wrap(async (req, res) => {
 }));
 
 // ============================================================
+// 批量顺延逾期任务到今天
+//   POST /api/tasks/postpone  body: { ids: [1,2,3] }
+//   仅更新：当前数据范围内、未完成、非重复、且确实逾期（due_date < 今天）的任务
+//   「今天」统一由服务端按北京时间（APP_TZ_OFFSET_MIN）计算，前端不能指定日期
+// ============================================================
+app.post('/api/tasks/postpone', wrap(async (req, res) => {
+  const caps = await detectCapabilities();
+  const doneCol = await detectDoneColumn();
+  const ctx = await ownerScope(req);
+
+  if (!caps.columns.due_date) {
+    return fail(res, 503, 'NO_DUE_DATE', '数据库尚未启用截止日期字段');
+  }
+
+  const raw = req.body && req.body.ids;
+  const ids = Array.from(new Set((Array.isArray(raw) ? raw : [])
+    .map((x) => Number(x))
+    .filter((x) => Number.isInteger(x) && x > 0)));
+  if (!ids.length) return fail(res, 400, 'INVALID_IDS', '请选择要顺延的任务');
+  if (ids.length > 200) return fail(res, 400, 'TOO_MANY_IDS', '一次最多顺延 200 条');
+
+  const today = todayStr();
+
+  // 先按当前数据范围与条件筛出可顺延的任务（普通用户只能命中自己的数据）
+  const selectCols = ['id'];
+  if (caps.columns.repeat_type) selectCols.push('repeat_type');
+  let readQ = supabase.from('tasks')
+    .select(selectCols.join(','))
+    .in('id', ids)
+    .lt('due_date', today)
+    .eq(doneCol, false);
+  readQ = scopeQuery(readQ, ctx, caps, 'tasks');
+  const { data: rows, error: readErr } = await readQ;
+  if (readErr) return fail(res, 500, 'DB_ERROR', readErr.message);
+
+  const eligible = (rows || [])
+    .filter((r) => !caps.columns.repeat_type || !r.repeat_type || r.repeat_type === 'none')
+    .map((r) => r.id);
+
+  if (!eligible.length) {
+    return res.json({ success: true, data: { today, updated: 0, ids: [] } });
+  }
+
+  // 更新时仍带上相同条件，避免并发期间任务状态变化被误改
+  let updQ = supabase.from('tasks')
+    .update({ due_date: today })
+    .in('id', eligible)
+    .lt('due_date', today)
+    .eq(doneCol, false);
+  updQ = scopeQuery(updQ, ctx, caps, 'tasks');
+  const { data, error } = await updQ.select('id');
+  if (error) return fail(res, 500, 'DB_ERROR', error.message);
+
+  const updatedIds = (data || []).map((r) => r.id);
+  res.json({
+    success: true,
+    data: { today, updated: updatedIds.length, ids: updatedIds }
+  });
+}));
+
+// ============================================================
 // 修改任务
 //   PATCH /api/tasks/:id
 //   支持：title / priority / category / dueDate / repeatType / repeatUntil
@@ -602,7 +663,11 @@ async function maybeSpawnRepeat(task, caps, doneCol) {
   const type = task.repeat_type || 'none';
   if (type === 'none') return;
 
-  const next = nextDueDate(task.due_date, type);
+  // 以「今天」和原截止日中较晚者为锚点：
+  // 逾期打卡后下一次从今天起算，不再生成一条新的逾期任务
+  const today = todayStr();
+  const anchor = task.due_date && task.due_date > today ? task.due_date : today;
+  const next = nextDueDate(anchor, type);
   if (!next) return;
 
   // 超过重复终止日期就不再生成

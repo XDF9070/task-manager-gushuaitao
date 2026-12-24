@@ -188,47 +188,190 @@
     if (document.getElementById('ownerScopeStyle')) return;
     var style = document.createElement('style');
     style.id = 'ownerScopeStyle';
-    style.textContent =
-      '#ownerScopeWrap{display:inline-flex;align-items:center;min-width:0}' +
-      '#ownerScopeSelect{height:32px;max-width:116px;border:1px solid var(--border-2,#ddddf0);' +
-      'border-radius:9px;background:var(--card,#ffffff);color:var(--text,#1f2136);' +
-      'padding:0 6px;font-size:12px;font-family:inherit;cursor:pointer}' +
-      '@media (max-width:640px){#ownerScopeSelect{max-width:78px;height:30px;padding:0 2px}}';
+    style.textContent = [
+      '.owner-scope{position:relative;display:inline-flex;align-items:center;flex-shrink:0;min-width:0}',
+      '.owner-scope-btn{display:inline-flex;align-items:center;gap:6px;height:32px;max-width:128px;' +
+        'padding:0 9px;border:1px solid var(--border-2,#ddddf0);border-radius:9px;background:var(--card,#fff);' +
+        'color:var(--text,#1f2136);font-size:12px;font-family:inherit;cursor:pointer;white-space:nowrap}',
+      '.owner-scope-btn:hover{border-color:var(--primary-light,#b9b0ff)}',
+      '.owner-scope-btn .os-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
+      '.owner-scope-btn .os-arrow{flex-shrink:0;font-size:9px;color:var(--text-3,#8a8fa3)}',
+      '.owner-scope-panel{position:absolute;top:calc(100% + 6px);right:0;width:260px;max-width:calc(100vw - 24px);' +
+        'box-sizing:border-box;background:var(--card,#fff);border:1px solid var(--border,#e6e8f0);border-radius:12px;' +
+        'box-shadow:0 12px 32px rgba(20,24,60,.16);z-index:80;padding:8px;color:var(--text,#1f2136)}',
+      '.owner-scope-search{display:block;width:100%;box-sizing:border-box;height:32px;padding:0 10px;' +
+        'border:1px solid var(--border,#e6e8f0);border-radius:8px;background:var(--bg-soft,#f6f7fb);' +
+        'color:var(--text,#1f2136);font-size:12px;font-family:inherit;outline:none;margin-bottom:6px}',
+      '.owner-scope-search:focus{border-color:var(--primary-light,#b9b0ff)}',
+      '.owner-scope-list{max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:2px}',
+      '.owner-scope-item{display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:7px 9px;' +
+        'border:0;border-radius:8px;background:none;color:var(--text,#1f2136);font-size:12.5px;font-family:inherit;' +
+        'text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0}',
+      '.owner-scope-item:hover{background:var(--bg-soft,#f4f5fa)}',
+      '.owner-scope-item.is-active{background:var(--primary-soft,#efedff);color:var(--primary,#6c5ce7);font-weight:600}',
+      '.owner-scope-item .os-tag{margin-left:auto;font-size:10px;color:var(--text-3,#8a8fa3);flex-shrink:0;font-weight:400}',
+      '.owner-scope-sep{height:1px;background:var(--border,#e6e8f0);margin:4px 2px;flex-shrink:0}',
+      '.owner-scope-empty{padding:10px 9px;font-size:12px;color:var(--text-3,#8a8fa3)}',
+      '@media (max-width:960px){.owner-scope-btn{max-width:96px;height:30px;padding:0 7px}}'
+    ].join('');
     document.head.appendChild(style);
   }
 
   function mountScopeSelect(isAdmin) {
     if (!isAdmin) return;
     var actions = document.querySelector('.topbar-actions');
-    if (!actions || document.getElementById('ownerScopeSelect')) return;
+    if (!actions || document.getElementById('ownerScopeWrap')) return;
     injectScopeStyle();
 
-    var wrap = document.createElement('span');
+    var wrap = document.createElement('div');
     wrap.id = 'ownerScopeWrap';
+    wrap.className = 'owner-scope';
     wrap.title = '数据范围：管理员可查看和管理全部用户，或指定某个用户';
 
-    var sel = document.createElement('select');
-    sel.id = 'ownerScopeSelect';
-    sel.setAttribute('aria-label', '数据范围');
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'ownerScopeBtn';
+    btn.className = 'owner-scope-btn';
+    btn.setAttribute('aria-haspopup', 'listbox');
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('aria-label', '数据范围');
+    var label = document.createElement('span');
+    label.className = 'os-label';
+    var arrow = document.createElement('span');
+    arrow.className = 'os-arrow';
+    arrow.textContent = '▾';
+    btn.appendChild(label);
+    btn.appendChild(arrow);
 
-    function addOption(value, label) {
-      var o = document.createElement('option');
-      o.value = value;
-      o.textContent = label;
-      sel.appendChild(o);
+    var panel = document.createElement('div');
+    panel.id = 'ownerScopePanel';
+    panel.className = 'owner-scope-panel';
+    panel.hidden = true;
+
+    var search = document.createElement('input');
+    search.type = 'text';
+    search.className = 'owner-scope-search';
+    search.id = 'ownerScopeSearch';
+    search.placeholder = '搜索成员姓名…';
+    search.autocomplete = 'off';
+    search.setAttribute('aria-label', '搜索成员');
+    panel.appendChild(search);
+
+    var list = document.createElement('div');
+    list.className = 'owner-scope-list';
+    list.id = 'ownerScopeList';
+    list.setAttribute('role', 'listbox');
+    panel.appendChild(list);
+
+    wrap.appendChild(btn);
+    wrap.appendChild(panel);
+
+    var members = [];   // 成员列表（不含自己）
+    var keyword = '';
+
+    function scopeLabel() {
+      var v = readScope();
+      if (v === '') return '我的数据';
+      if (v === 'all') return '全部用户';
+      var hit = members.filter(function (u) { return u.id === v; })[0];
+      return hit ? hit.name : '指定用户';
     }
-    addOption('', '我的数据');
-    addOption('all', '全部用户');
+    function refreshLabel() { label.textContent = scopeLabel(); }
 
-    var cur = readScope();
-    sel.value = cur;
-
-    sel.addEventListener('change', function () {
-      storageSet(SCOPE_KEY, sel.value);
+    function setScope(v) {
+      if ((readScope() || '') === (v || '')) { closePanel(); return; }
+      storageSet(SCOPE_KEY, v);
       window.location.reload();
-    });
+    }
 
-    wrap.appendChild(sel);
+    function makeSep() {
+      var sep = document.createElement('div');
+      sep.className = 'owner-scope-sep';
+      sep.setAttribute('role', 'presentation');
+      return sep;
+    }
+
+    function makeItem(value, text, current, tag) {
+      var item = document.createElement('button');
+      item.type = 'button';
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', current ? 'true' : 'false');
+      item.className = 'owner-scope-item' + (current ? ' is-active' : '');
+      item.dataset.scope = value;
+      var nameEl = document.createElement('span');
+      nameEl.textContent = text;
+      item.appendChild(nameEl);
+      if (tag) {
+        var tagEl = document.createElement('span');
+        tagEl.className = 'os-tag';
+        tagEl.textContent = tag;
+        item.appendChild(tagEl);
+      }
+      item.addEventListener('click', function () { setScope(value); });
+      return item;
+    }
+
+    // 固定区：我的数据置顶、全部用户第二，不参与搜索过滤
+    // 成员区：按输入关键字过滤姓名，没有匹配时给出空状态
+    function renderPanel() {
+      var cur = readScope();
+      list.innerHTML = '';
+      list.appendChild(makeItem('', '我的数据', cur === '', '仅自己'));
+      list.appendChild(makeItem('all', '全部用户', cur === 'all'));
+      list.appendChild(makeSep());
+
+      var kw = keyword.trim().toLowerCase();
+      var hit = members.filter(function (u) {
+        return !kw || String(u.name || '').toLowerCase().indexOf(kw) >= 0;
+      });
+      if (!hit.length) {
+        var empty = document.createElement('div');
+        empty.className = 'owner-scope-empty';
+        empty.textContent = kw ? '未找到匹配成员' : '暂无可切换的成员';
+        list.appendChild(empty);
+        return;
+      }
+      hit.forEach(function (u) {
+        list.appendChild(makeItem(
+          u.id,
+          u.name + (u.role === 'admin' ? '（管理员）' : ''),
+          cur === u.id
+        ));
+      });
+    }
+
+    function openPanel() {
+      keyword = '';
+      search.value = '';
+      renderPanel();
+      panel.hidden = false;
+      btn.setAttribute('aria-expanded', 'true');
+      setTimeout(function () { search.focus(); }, 0);
+    }
+    function closePanel() {
+      if (panel.hidden) return;
+      panel.hidden = true;
+      btn.setAttribute('aria-expanded', 'false');
+    }
+
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (panel.hidden) openPanel(); else closePanel();
+    });
+    panel.addEventListener('click', function (e) { e.stopPropagation(); });
+    search.addEventListener('input', function () {
+      keyword = search.value;
+      renderPanel();
+    });
+    search.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') { e.preventDefault(); closePanel(); btn.focus(); }
+    });
+    document.addEventListener('click', closePanel);
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closePanel(); });
+
+    refreshLabel();
+    renderPanel();
+
     var anchor = document.getElementById('btnLogout') || document.getElementById('userAvatar');
     if (anchor && anchor.parentNode === actions) actions.insertBefore(wrap, anchor);
     else actions.appendChild(wrap);
@@ -239,18 +382,18 @@
       .then(function (j) {
         if (!j || !j.success || !j.data || !j.data.items) return;
         var selfId = j.data.me && j.data.me.id;
-        j.data.items.forEach(function (u) {
-          if (!u || !u.id || u.id === selfId) return;
-          // 只列普通用户即可，其他管理员账号也可作为范围
-          addOption(u.id, u.name + (u.role === 'admin' ? '（管理员）' : ''));
+        members = j.data.items.filter(function (u) {
+          return u && u.id && u.id !== selfId;
+        }).map(function (u) {
+          return { id: u.id, name: u.name || '未命名', role: u.role || '' };
         });
+        // 之前记住的范围若指向自己，回退到「我的数据」
         var stored = readScope();
         if (stored && stored !== 'all' && stored === selfId) {
           storageSet(SCOPE_KEY, '');
-          sel.value = '';
-          return;
         }
-        sel.value = stored;
+        refreshLabel();
+        if (!panel.hidden) renderPanel();
       })
       .catch(function () { /* 用户列表加载失败时仍可用「我的数据/全部用户」 */ });
   }

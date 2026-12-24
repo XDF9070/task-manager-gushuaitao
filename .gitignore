@@ -9,3 +9,4 @@ docs/baseline-v3/
 dev-v3.log
 .env*
 *.private.sql
+output/
