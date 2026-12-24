@@ -1,37 +1,46 @@
 /* ============================================================
-   伴学空间（Demo）· 纯前端本地演示模块
+   伴学空间（Demo）· 云自习室 Realtime Presence + 本地演示
    ------------------------------------------------------------
    · 单页三合一：云自习室 / 学习晒图 / 树洞对讲机（顶部小 Tab 切换）
-   · 全部使用本地预设假数据，点赞、评论、吐槽、专注倒计时只存在内存里，
-     刷新页面即恢复初始状态
-   · 不读写 Supabase、不发起任何 fetch 请求，不改动任务 / 番茄钟 / 健身逻辑
-   · 对外只暴露 window.BuddySpace.open()
+   · 云自习室：基于 Supabase Realtime Presence 的真实同桌计时
+       - 频道：study-room:${roomId}
+       - 进入房间 track { user_id, name, task, joined_at }
+       - 退出 / 离开本页 / 组件卸载：untrack + removeChannel
+       - 1 秒定时器按 Date.now() - joined_at 实时显示「已专注 HH:MM:SS」
+       - 在线人数 = onlineUsers.length（不再使用预设假人数）
+       - 未登录 / 未配置公共密钥 / 连接失败：提示并降级为本地单人计时
+   · 学习晒图 / 树洞对讲机：仍为本地假数据，只存在内存，刷新即恢复
+   · 不修改任务 / 番茄钟 / 健身中心等既有逻辑与表结构
+   · 对外暴露 window.BuddySpace.open() / close()
    ============================================================ */
 (function () {
   'use strict';
 
   var ICON_NS = 'http://www.w3.org/2000/svg';
+  var RT_TOPIC_PREFIX = 'study-room:';
+  var RT_CONNECT_TIMEOUT = 8000;
+  var RT_MAX_MEMBERS = 200;
 
-  /* ================= 预设假数据 ================= */
+  /* ================= 预设数据 ================= */
   var ROOM_PRESET = [
     {
       id: 'math', name: '高数自习室', subject: '高等数学', tone: 'indigo',
-      place: '图书馆 3F · 静音自习', online: 42, minutes: 25,
+      place: '图书馆 3F · 静音自习', minutes: 25,
       task: '订正高数第三章错题'
     },
     {
       id: 'english', name: '四六级晨读室', subject: '大学英语', tone: 'blue',
-      place: '线上 · 可开麦跟读', online: 28, minutes: 45,
+      place: '线上 · 可开麦跟读', minutes: 45,
       task: '背 50 个六级核心词'
     },
     {
       id: 'ds', name: '数据结构刷题室', subject: '数据结构', tone: 'teal',
-      place: '自习室 A · 静音', online: 35, minutes: 50,
+      place: '自习室 A · 静音', minutes: 50,
       task: '完成二叉树遍历 3 道题'
     },
     {
       id: 'python', name: 'Python 项目室', subject: 'Python 程序设计', tone: 'orange',
-      place: '线上 · 静音讨论', online: 19, minutes: 30,
+      place: '线上 · 静音讨论', minutes: 30,
       task: '写课程设计开题提纲'
     }
   ];
@@ -89,8 +98,9 @@
     { key: 'radio', label: '树洞对讲机' }
   ];
 
-  /* ================= 模块状态（仅内存） ================= */
+  /* ================= 模块状态（内存） ================= */
   var mounted = false;
+  var active = false;
   var host = null;
   var els = {};
   var activeTab = 'room';
@@ -100,10 +110,29 @@
   var radioFilter = '全部';
   var focusId = null;
   var ticker = null;
-  var focusStats = { sessions: 0, minutes: 0 };
-  var roomRefs = {};
+  var memberRefs = {};
   var postRefs = {};
   var seq = 0;
+
+  /* Realtime Presence 状态：任一时刻只保留当前房间的一个频道 */
+  var rt = {
+    loaded: false,
+    loading: null,
+    cfg: null,          // { url, anonKey, user: { id, name } }
+    available: false,   // 是否具备连接 Realtime 的全部条件
+    reason: '',         // NOT_LOGGED_IN / PUBLIC_KEY_MISSING / SDK_MISSING / CONFIG_FAILED / CONNECT_FAILED
+    client: null,
+    channel: null,
+    epoch: 0,
+    status: 'idle',     // idle / connecting / connected / local
+    subscribed: false,
+    tracked: false,
+    timer: null,
+    joinedAt: 0,
+    task: '',
+    users: []           // 最近一次 Presence 同步到的成员列表
+  };
+  var cfgSeq = 0;
 
   /* ================= 小工具 ================= */
   function h(tag, cls, text) {
@@ -123,11 +152,41 @@
     return svg;
   }
 
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+  // 房间目标时长用 mm:ss（如 25:00）
   function fmtClock(sec) {
-    var s = Math.max(0, sec);
-    var m = Math.floor(s / 60);
-    var r = s % 60;
-    return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
+    var s = Math.max(0, Math.floor(sec));
+    return pad2(Math.floor(s / 60)) + ':' + pad2(s % 60);
+  }
+
+  // 专注时长用 HH:MM:SS（小时可超过 99）
+  function fmtHms(sec) {
+    var s = Math.max(0, Math.floor(sec));
+    var hh = Math.floor(s / 3600);
+    var mm = Math.floor((s % 3600) / 60);
+    var ss = s % 60;
+    return pad2(hh) + ':' + pad2(mm) + ':' + pad2(ss);
+  }
+
+  function cleanStr(v, max) {
+    if (v == null) return '';
+    var s = String(v).replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    return s.length > max ? s.slice(0, max) : s;
+  }
+
+  function hashStr(s) {
+    var x = 0;
+    for (var i = 0; i < s.length; i++) x = (x * 31 + s.charCodeAt(i)) >>> 0;
+    return x;
+  }
+
+  function initialOf(name) {
+    var s = String(name || '').trim();
+    if (!s) return '?';
+    var first = s.charAt(0);
+    if (/[\ud800-\udbff]/.test(first) && s.length > 1) first += s.charAt(1);
+    return first;
   }
 
   function findRoom(id) {
@@ -138,6 +197,39 @@
   function findPost(id) {
     for (var i = 0; i < posts.length; i++) if (posts[i].id === id) return posts[i];
     return null;
+  }
+
+  /* ================= 身份 ================= */
+  function identity() {
+    if (rt.cfg && rt.cfg.user && rt.cfg.user.id) return rt.cfg.user;
+    if (rt.loaded) return { id: 'local:self', name: '我' };
+    var u = window.__SMARTTASK_USER__;
+    if (u && typeof u.name === 'string' && u.name.trim()) {
+      return { id: 'local:' + u.name.trim(), name: u.name.trim().slice(0, 20) };
+    }
+    return { id: 'local:self', name: '我' };
+  }
+
+  function selfMember() {
+    var me = identity();
+    var room = findRoom(focusId);
+    return {
+      user_id: String(me.id),
+      name: me.name || '同学',
+      task: rt.task || (room ? room.task : '自习中'),
+      joined_at: rt.joinedAt || Date.now()
+    };
+  }
+
+  function isSelf(m) {
+    return !!m && String(m.user_id) === String(identity().id);
+  }
+
+  function compareMembers(a, b) {
+    var am = isSelf(a), bm = isSelf(b);
+    if (am !== bm) return am ? -1 : 1;
+    if (a.joined_at !== b.joined_at) return a.joined_at - b.joined_at;
+    return String(a.name).localeCompare(String(b.name), 'zh-Hans-CN');
   }
 
   /* ================= 骨架（静态模板，不含任何用户输入） ================= */
@@ -157,7 +249,7 @@
         '<header class="bs-head">' +
           '<div class="bs-head-main">' +
             '<h2 class="bs-title">伴学空间<span class="bs-demo-tag">Demo</span></h2>' +
-            '<p class="bs-sub">云自习室、学习晒图与树洞对讲机三合一演示：全部为本地预设假数据，点赞、评论、吐槽只保存在当前页面内存，刷新即恢复。</p>' +
+            '<p class="bs-sub">云自习室已接入 Supabase Realtime Presence，实时显示同桌在线与各自的专注时长；学习晒图、树洞对讲机仍为本地演示数据，刷新即恢复。</p>' +
           '</div>' +
           '<span class="bs-data-badge"><i></i>演示数据 / V4 规划接入 Storage 与 RLS</span>' +
         '</header>' +
@@ -166,13 +258,42 @@
 
         /* ---------- 云自习室 ---------- */
         '<section class="bs-panel" data-bs-panel="room" role="tabpanel">' +
-          '<div class="bs-stats">' +
-            '<div class="bs-stat"><span class="bs-stat-label">在线总人数</span><b class="bs-stat-value" id="bsStatOnline">0</b></div>' +
-            '<div class="bs-stat"><span class="bs-stat-label">当前专注房间</span><b class="bs-stat-value" id="bsStatFocus">未开始</b></div>' +
-            '<div class="bs-stat"><span class="bs-stat-label">今日专注（演示）</span><b class="bs-stat-value" id="bsStatDone">0 次 · 0 分钟</b></div>' +
+          '<div class="bs-rt-banner" id="bsRtBanner" data-state="loading" role="status" aria-live="polite">' +
+            '<span class="bs-rt-dot" aria-hidden="true"></span>' +
+            '<span class="bs-rt-text" id="bsRtText">正在检测实时同桌服务…</span>' +
+            '<button type="button" class="bs-btn bs-rt-retry" id="bsRtRetry" hidden>重试连接</button>' +
           '</div>' +
-          '<div class="bs-room-grid" id="bsRoomGrid"></div>' +
-          '<p class="bs-footnote">演示说明：房间人数、倒计时与绑定任务均为预设假数据；同时只专注一个房间，切换会自动退出当前房间，倒计时结束计入上方演示统计。</p>' +
+
+          '<div class="bs-stats">' +
+            '<div class="bs-stat"><span class="bs-stat-label">当前房间在线</span><b class="bs-stat-value bs-num" id="bsStatOnline">—</b></div>' +
+            '<div class="bs-stat"><span class="bs-stat-label">当前专注房间</span><b class="bs-stat-value" id="bsStatFocus">未开始</b></div>' +
+            '<div class="bs-stat"><span class="bs-stat-label">我的专注时长</span><b class="bs-stat-value bs-num" id="bsStatDone">—</b></div>' +
+          '</div>' +
+
+          '<div class="bs-room-lobby" id="bsRoomLobby">' +
+            '<div class="bs-room-grid" id="bsRoomGrid"></div>' +
+            '<p class="bs-footnote">房间列表不再使用预设假人数：点击「进入专注」后才会加入对应的 Realtime Presence 频道并开始计时。Presence 状态只存在频道内存中，不写入任务、番茄钟、健身等任何数据表。</p>' +
+          '</div>' +
+
+          '<div class="bs-inroom" id="bsRoomView" hidden>' +
+            '<div class="bs-inroom-head">' +
+              '<button type="button" class="bs-btn bs-inroom-back" id="bsRoomBack">← 房间列表</button>' +
+              '<span class="bs-inroom-count"><i class="bs-online-dot" aria-hidden="true"></i>在线 <b class="bs-num" id="bsInroomOnline">0</b> 人</span>' +
+              '<button type="button" class="bs-btn is-exit bs-inroom-exit" id="bsRoomExit">退出专注</button>' +
+            '</div>' +
+            '<div class="bs-inroom-title">' +
+              '<div class="bs-inroom-tags"><span class="bs-subject" id="bsInroomSubject"></span><h3 class="bs-inroom-name" id="bsInroomName"></h3></div>' +
+              '<p class="bs-inroom-meta" id="bsInroomMeta"></p>' +
+            '</div>' +
+            '<div class="bs-task-edit">' +
+              '<label for="bsRoomTaskInput">我的专注任务</label>' +
+              '<input class="bs-input" id="bsRoomTaskInput" type="text" maxlength="40" placeholder="正在做什么？" autocomplete="off">' +
+              '<button type="button" class="bs-btn" id="bsRoomTaskSave">更新任务</button>' +
+              '<p class="bs-task-msg" id="bsRoomTaskMsg" role="status"></p>' +
+            '</div>' +
+            '<div class="bs-members" id="bsMemberGrid"></div>' +
+            '<p class="bs-footnote">房间内页说明：成员卡片来自频道 study-room:&lt;roomId&gt; 的 Presence 状态；进入房间上报昵称、当前任务与开始时间（joined_at），退出房间或离开本页会立即清除在线状态。未登录或实时连接失败时自动降级为本地单人计时。</p>' +
+          '</div>' +
         '</section>' +
 
         /* ---------- 学习晒图 ---------- */
@@ -209,7 +330,390 @@
       '</div>';
   }
 
-  /* ================= 云自习室 ================= */
+  /* ============================================================
+     云自习室 · Realtime Presence
+     ============================================================ */
+
+  /* ---------- 配置读取（/api/realtime/config 只下发 anon/publishable key） ---------- */
+  function loadConfig(force) {
+    if (rt.loaded && !force) return Promise.resolve(rt.cfg);
+    if (rt.loading && !force) return rt.loading;
+    var mySeq = ++cfgSeq;
+    rt.loading = fetch('/api/realtime/config', { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .then(function (j) {
+        if (mySeq !== cfgSeq) return rt.cfg;
+        rt.loaded = true;
+        var info = j && j.realtime;
+        var user = j && j.authenticated && j.user && j.user.id ? j.user : null;
+        if (!user) {
+          rt.cfg = null; rt.available = false; rt.reason = 'NOT_LOGGED_IN';
+          return null;
+        }
+        var cleanUser = { id: cleanStr(user.id, 80), name: cleanStr(user.name, 20) || '同学' };
+        if (!info || !info.enabled || !info.url || !info.anonKey) {
+          rt.cfg = { url: '', anonKey: '', user: cleanUser };
+          rt.available = false;
+          rt.reason = 'PUBLIC_KEY_MISSING';
+          return rt.cfg;
+        }
+        rt.cfg = { url: String(info.url), anonKey: String(info.anonKey), user: cleanUser };
+        if (!window.supabase || typeof window.supabase.createClient !== 'function') {
+          rt.available = false; rt.reason = 'SDK_MISSING';
+        } else {
+          rt.available = true; rt.reason = '';
+        }
+        return rt.cfg;
+      })
+      .catch(function () {
+        if (mySeq !== cfgSeq) return rt.cfg;
+        rt.loaded = true; rt.cfg = null; rt.available = false; rt.reason = 'CONFIG_FAILED';
+        return null;
+      })
+      .then(function (cfg) {
+        if (mySeq === cfgSeq) rt.loading = null;
+        if (active) renderRtBanner();
+        return cfg;
+      });
+    return rt.loading;
+  }
+
+  function ensureClient() {
+    if (rt.client) return rt.client;
+    if (!rt.cfg || !rt.cfg.url || !rt.cfg.anonKey) return null;
+    if (!window.supabase || typeof window.supabase.createClient !== 'function') return null;
+    try {
+      rt.client = window.supabase.createClient(rt.cfg.url, rt.cfg.anonKey, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+      });
+    } catch (_) {
+      rt.client = null;
+      rt.available = false;
+      rt.reason = 'SDK_MISSING';
+    }
+    return rt.client;
+  }
+
+  function rtReasonText() {
+    switch (rt.reason) {
+      case 'NOT_LOGGED_IN': return '未登录';
+      case 'PUBLIC_KEY_MISSING': return '服务端未配置 SUPABASE_ANON_KEY';
+      case 'SDK_MISSING': return '实时组件未加载';
+      case 'CONFIG_FAILED': return '配置读取失败';
+      case 'CONNECT_FAILED': return '实时连接失败';
+      default: return '实时服务不可用';
+    }
+  }
+
+  function renderRtBanner() {
+    if (!els.rtBanner) return;
+    var state = 'warn';
+    var text = '';
+    var retry = false;
+    if (!rt.loaded) {
+      state = 'loading';
+      text = '正在检测实时同桌服务…';
+    } else if (focusId) {
+      if (rt.status === 'connected') {
+        state = 'ok';
+        text = '实时同桌已连接 · ' + RT_TOPIC_PREFIX + focusId + ' · 在线 ' + getOnlineUsers().length + ' 人';
+      } else if (rt.status === 'connecting') {
+        state = 'loading';
+        text = '正在连接实时同桌…';
+      } else {
+        text = '未连接实时同桌（' + rtReasonText() + '），已降级为本地单人计时';
+        retry = rt.reason === 'CONNECT_FAILED' || rt.reason === 'CONFIG_FAILED';
+      }
+    } else if (rt.available) {
+      state = 'ok';
+      text = '实时服务就绪 · 进入房间后可看到同桌在线与专注时长';
+    } else {
+      text = '实时同桌不可用（' + rtReasonText() + '）· 进入房间将使用本地单人计时';
+      retry = rt.reason === 'CONNECT_FAILED' || rt.reason === 'CONFIG_FAILED';
+    }
+    els.rtBanner.dataset.state = state;
+    els.rtText.textContent = text;
+    if (els.rtRetry) els.rtRetry.hidden = !retry;
+  }
+
+  /* ---------- Presence 数据解析 ---------- */
+  function readPresence(channel) {
+    var state = {};
+    try { state = channel.presenceState() || {}; } catch (_) { state = {}; }
+    var out = [];
+    var seen = {};
+    Object.keys(state).forEach(function (key) {
+      if (out.length >= RT_MAX_MEMBERS) return;
+      var arr = state[key];
+      if (!Array.isArray(arr) || !arr.length) return;
+      for (var i = arr.length - 1; i >= 0; i--) {
+        var meta = arr[i] || {};
+        var uid = cleanStr(meta.user_id, 80) || cleanStr(key, 80);
+        if (!uid || seen[uid]) continue;
+        seen[uid] = true;
+        var joined = Number(meta.joined_at);
+        if (!isFinite(joined) || joined <= 0) joined = Date.now();
+        out.push({
+          user_id: uid,
+          name: cleanStr(meta.name, 20) || '同学',
+          task: cleanStr(meta.task, 60) || '自习中',
+          joined_at: joined
+        });
+        break;
+      }
+    });
+    out.sort(compareMembers);
+    return out;
+  }
+
+  function getOnlineUsers() {
+    if (!focusId) return [];
+    var list = rt.users && rt.users.length ? rt.users.slice() : [];
+    var self = selfMember();
+    var hasSelf = false;
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i].user_id) === String(self.user_id)) { hasSelf = true; break; }
+    }
+    if (!hasSelf) list.push(self);
+    list.sort(compareMembers);
+    return list;
+  }
+
+  /* ---------- 频道生命周期 ---------- */
+  function clearConnectTimer() {
+    if (rt.timer) { clearTimeout(rt.timer); rt.timer = null; }
+  }
+
+  function dropChannel() {
+    clearConnectTimer();
+    rt.epoch += 1;
+    var ch = rt.channel;
+    var client = rt.client;
+    var wasTracked = rt.tracked;
+    rt.channel = null;
+    rt.subscribed = false;
+    rt.tracked = false;
+    if (!ch) return;
+    try {
+      if (wasTracked && typeof ch.untrack === 'function') {
+        var p = ch.untrack();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      }
+    } catch (_) {}
+    try {
+      if (client && typeof client.removeChannel === 'function') {
+        var q = client.removeChannel(ch);
+        if (q && typeof q.catch === 'function') q.catch(function () {});
+      } else if (typeof ch.unsubscribe === 'function') {
+        ch.unsubscribe();
+      }
+    } catch (_) {}
+  }
+
+  function buildPresence() {
+    var me = identity();
+    var room = findRoom(focusId);
+    return {
+      user_id: String(me.id),
+      name: me.name || '同学',
+      task: rt.task || (room ? room.task : '自习中'),
+      joined_at: rt.joinedAt || Date.now()
+    };
+  }
+
+  function degrade(reason) {
+    rt.reason = reason || rt.reason || 'CONFIG_FAILED';
+    dropChannel();
+    if (!focusId) { renderRtBanner(); return; }
+    rt.status = 'local';
+    rt.users = [];
+    renderRtBanner();
+    renderMembers();
+    renderStats();
+  }
+
+  function trackSelf(channel, epoch) {
+    rt.tracked = true;
+    var payload = buildPresence();
+    try {
+      var p = channel.track(payload);
+      if (p && typeof p.then === 'function') {
+        p.then(function (res) {
+          if (epoch !== rt.epoch || rt.channel !== channel) return;
+          if (res !== 'ok') { degrade('CONNECT_FAILED'); return; }
+          handlePresenceSync();
+        }).catch(function () {
+          if (epoch !== rt.epoch || rt.channel !== channel) return;
+          degrade('CONNECT_FAILED');
+        });
+      }
+    } catch (_) {
+      if (epoch === rt.epoch && rt.channel === channel) degrade('CONNECT_FAILED');
+    }
+  }
+
+  function connectRoom(room) {
+    var client = ensureClient();
+    if (!client || !rt.cfg || !rt.cfg.user) { degrade(rt.reason || 'CONFIG_FAILED'); return; }
+    dropChannel();
+    var epoch = rt.epoch;
+    rt.reason = '';
+    rt.status = 'connecting';
+    rt.subscribed = false;
+    rt.tracked = false;
+    rt.users = [];
+
+    var me = rt.cfg.user;
+    var topic = RT_TOPIC_PREFIX + room.id;
+    var channel;
+    try {
+      channel = client.channel(topic, {
+        config: { presence: { key: String(me.id), enabled: true } }
+      });
+    } catch (_) {
+      degrade('SDK_MISSING');
+      return;
+    }
+    rt.channel = channel;
+
+    function alive() {
+      return epoch === rt.epoch && rt.channel === channel && !!focusId;
+    }
+
+    try {
+      channel.on('presence', { event: 'sync' }, function () {
+        if (!alive()) return;
+        handlePresenceSync();
+      });
+    } catch (_) {
+      degrade('SDK_MISSING');
+      return;
+    }
+
+    rt.timer = setTimeout(function () {
+      if (!alive()) return;
+      if (!rt.subscribed) degrade('CONNECT_FAILED');
+    }, RT_CONNECT_TIMEOUT);
+
+    try {
+      channel.subscribe(function (status) {
+        if (!alive()) return;
+        if (status === 'SUBSCRIBED') {
+          clearConnectTimer();
+          rt.subscribed = true;
+          rt.status = 'connected';
+          // 首次订阅与断线重连都会走到这里：用同一个 joined_at 重新 track
+          trackSelf(channel, epoch);
+          renderRtBanner();
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          degrade('CONNECT_FAILED');
+        }
+      });
+    } catch (_) {
+      degrade('CONNECT_FAILED');
+    }
+  }
+
+  function handlePresenceSync() {
+    if (!focusId || !rt.channel) return;
+    var list = readPresence(rt.channel);
+    var self = selfMember();
+    var hasSelf = false;
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i].user_id) === String(self.user_id)) { hasSelf = true; break; }
+    }
+    if (!list.length) list = [self];
+    else if (!hasSelf) list.push(self);
+    list.sort(compareMembers);
+    rt.users = list;
+    renderMembers();
+    renderRtBanner();
+  }
+
+  function enterRoom(id) {
+    var room = findRoom(id);
+    if (!room || focusId === id) return;
+    if (focusId) exitRoom();
+
+    focusId = id;
+    rt.joinedAt = Date.now();
+    rt.task = room.task;
+    rt.users = [];
+    rt.status = 'connecting';
+    rt.subscribed = false;
+    rt.tracked = false;
+
+    showRoomView(room);
+    renderMembers();
+    renderStats();
+    startTicker();
+    renderRtBanner();
+
+    var enterId = id;
+    if (rt.loaded) {
+      if (!rt.available || !rt.cfg || !rt.cfg.user) {
+        degrade(rt.reason || 'CONFIG_FAILED');
+        return;
+      }
+      connectRoom(room);
+      return;
+    }
+    loadConfig(false).then(function () {
+      if (focusId !== enterId) return;
+      if (!rt.available || !rt.cfg || !rt.cfg.user) {
+        degrade(rt.reason || 'CONFIG_FAILED');
+        return;
+      }
+      connectRoom(room);
+    });
+  }
+
+  function exitRoom() {
+    if (!focusId && !rt.channel) return;
+    dropChannel();
+    stopTicker();
+    focusId = null;
+    rt.joinedAt = 0;
+    rt.task = '';
+    rt.users = [];
+    rt.status = 'idle';
+    rt.subscribed = false;
+    memberRefs = {};
+    if (els.memberGrid) els.memberGrid.textContent = '';
+    showLobbyView();
+    renderStats();
+    renderRtBanner();
+  }
+
+  function retryRealtime() {
+    if (!focusId) {
+      loadConfig(true).then(function () { if (active) renderRtBanner(); });
+      return;
+    }
+    var room = findRoom(focusId);
+    if (!room) return;
+    dropChannel();
+    rt.status = 'connecting';
+    rt.users = [];
+    rt.subscribed = false;
+    rt.tracked = false;
+    renderMembers();
+    renderStats();
+    renderRtBanner();
+    loadConfig(true).then(function () {
+      if (!focusId || focusId !== room.id) return;
+      if (!rt.available || !rt.cfg || !rt.cfg.user) {
+        degrade(rt.reason || 'CONFIG_FAILED');
+        return;
+      }
+      connectRoom(room);
+    });
+  }
+
+  /* ---------- 云自习室 · 大厅与房间内页渲染 ---------- */
   function renderRooms() {
     els.roomGrid.textContent = '';
     rooms.forEach(function (room) {
@@ -219,73 +723,147 @@
 
       var top = h('div', 'bs-room-top');
       top.appendChild(h('span', 'bs-subject', room.subject));
-      var onlineWrap = h('span', 'bs-online');
-      onlineWrap.appendChild(h('i', 'bs-online-dot'));
-      var onlineNum = h('b', 'bs-num', String(room.online));
-      onlineWrap.appendChild(onlineNum);
-      onlineWrap.appendChild(document.createTextNode(' 人在线'));
-      top.appendChild(onlineWrap);
+      var online = h('span', 'bs-online');
+      online.appendChild(h('i', 'bs-online-dot'));
+      online.appendChild(document.createTextNode('实时在线'));
+      top.appendChild(online);
       card.appendChild(top);
 
       card.appendChild(h('h3', 'bs-room-name', room.name));
       card.appendChild(h('p', 'bs-room-place', room.place));
 
       var timerRow = h('div', 'bs-room-timer-row');
-      var timer = h('span', 'bs-timer bs-num', fmtClock(room.remaining));
-      var state = h('span', 'bs-room-state', '未进入专注');
-      timerRow.appendChild(timer);
-      timerRow.appendChild(state);
+      timerRow.appendChild(h('span', 'bs-timer bs-num', fmtClock(room.minutes * 60)));
+      timerRow.appendChild(h('span', 'bs-room-state', '目标 ' + room.minutes + ' 分钟'));
       card.appendChild(timerRow);
 
       var hint = h('div', 'bs-task-hint');
-      var hintLabel = h('span', 'bs-task-label', '当前绑定任务');
-      var hintTask = h('b', 'bs-task-name', room.task);
-      hint.appendChild(hintLabel);
-      hint.appendChild(hintTask);
+      hint.appendChild(h('span', 'bs-task-label', '当前绑定任务'));
+      hint.appendChild(h('b', 'bs-task-name', room.task));
       card.appendChild(hint);
 
       var btn = h('button', 'bs-btn bs-btn-primary bs-btn-block', '进入专注');
       btn.type = 'button';
-      btn.dataset.bsAct = 'toggle';
+      btn.dataset.bsAct = 'enter';
       btn.dataset.room = room.id;
-      btn.setAttribute('aria-pressed', 'false');
       card.appendChild(btn);
 
       els.roomGrid.appendChild(card);
-      roomRefs[room.id] = { card: card, onlineNum: onlineNum, timer: timer, state: state, hintLabel: hintLabel, btn: btn };
-      syncRoom(room);
     });
   }
 
-  function syncRoom(room, stateText) {
-    var ref = roomRefs[room.id];
-    if (!ref) return;
-    var on = focusId === room.id;
-    ref.card.classList.toggle('is-focus', on);
-    ref.onlineNum.textContent = String(room.online + (on ? 1 : 0));
-    ref.timer.textContent = fmtClock(room.remaining);
-    ref.timer.classList.toggle('is-running', on);
-    ref.btn.textContent = on ? '退出专注' : '进入专注';
-    ref.btn.classList.toggle('is-exit', on);
-    ref.btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    ref.hintLabel.textContent = on ? '正在专注' : '当前绑定任务';
-    ref.state.textContent = stateText || (on ? '专注中 · 计时进行中' : '未进入专注');
-    ref.state.classList.toggle('is-live', on);
+  function showRoomView(room) {
+    els.roomLobby.hidden = true;
+    els.roomView.hidden = false;
+    els.roomView.dataset.tone = room.tone;
+    els.inroomSubject.textContent = room.subject;
+    els.inroomName.textContent = room.name;
+    els.inroomMeta.textContent = room.place + ' · 目标 ' + room.minutes + ' 分钟 · 频道 ' + RT_TOPIC_PREFIX + room.id;
+    if (els.taskInput) els.taskInput.value = rt.task;
+    if (els.taskMsg) els.taskMsg.textContent = '';
   }
 
-  function renderRoomSummary() {
+  function showLobbyView() {
+    if (els.roomView) els.roomView.hidden = true;
+    if (els.roomLobby) els.roomLobby.hidden = false;
+  }
+
+  function renderMembers() {
+    if (!els.memberGrid) return;
+    var users = getOnlineUsers();
+    memberRefs = {};
+    els.memberGrid.textContent = '';
+    var room = findRoom(focusId);
+
+    users.forEach(function (u) {
+      var me = isSelf(u);
+      var card = h('article', 'bs-member' + (me ? ' is-me' : ''));
+      card.dataset.uid = u.user_id;
+
+      var top = h('div', 'bs-member-top');
+      var av = h('span', 'bs-avatar-lg bs-av-' + (hashStr(u.user_id) % 6), initialOf(u.name));
+      top.appendChild(av);
+
+      var idBox = h('div', 'bs-member-id');
+      var nameRow = h('div', 'bs-member-name');
+      nameRow.appendChild(h('span', 'bs-member-nick', u.name));
+      if (me) nameRow.appendChild(h('span', 'bs-me-tag', '我'));
+      idBox.appendChild(nameRow);
+
+      var taskEl = h('div', 'bs-member-task');
+      taskEl.appendChild(document.createTextNode('正在做：'));
+      taskEl.appendChild(h('b', null, u.task));
+      idBox.appendChild(taskEl);
+      top.appendChild(idBox);
+      card.appendChild(top);
+
+      var elapsed = h('div', 'bs-elapsed bs-num', '已专注 00:00:00');
+      card.appendChild(elapsed);
+
+      var foot = h('div', 'bs-member-foot');
+      foot.appendChild(h('span', 'bs-member-state', me ? '我已进入专注' : '专注中'));
+      var goal = h('span', 'bs-member-goal', room ? ('目标 ' + room.minutes + ' 分钟') : '');
+      foot.appendChild(goal);
+      card.appendChild(foot);
+
+      els.memberGrid.appendChild(card);
+      memberRefs[u.user_id] = { el: elapsed, goal: goal };
+    });
+
+    if (els.inroomOnline) els.inroomOnline.textContent = String(users.length);
+    if (els.statOnline) els.statOnline.textContent = String(users.length);
+    refreshElapsed();
+  }
+
+  function refreshElapsed() {
+    if (!focusId) return;
+    var room = findRoom(focusId);
+    var target = room ? room.minutes * 60 : 0;
+    var now = Date.now();
+    var users = getOnlineUsers();
+    var self = null;
+
+    users.forEach(function (u) {
+      if (isSelf(u)) self = u;
+      var ref = memberRefs[u.user_id];
+      if (!ref) return;
+      var sec = Math.max(0, Math.floor((now - u.joined_at) / 1000));
+      var txt = '已专注 ' + fmtHms(sec);
+      if (ref.el.textContent !== txt) ref.el.textContent = txt;
+      if (ref.goal && target > 0) {
+        var done = sec >= target;
+        ref.goal.classList.toggle('is-done', done);
+        var gt = done ? '已达成目标 ' + room.minutes + ' 分钟' : '目标 ' + room.minutes + ' 分钟';
+        if (ref.goal.textContent !== gt) ref.goal.textContent = gt;
+      }
+    });
+
+    if (self && els.statDone) {
+      els.statDone.textContent = fmtHms(Math.max(0, Math.floor((now - self.joined_at) / 1000)));
+    }
+  }
+
+  function renderStats() {
     if (!els.statOnline) return;
-    var online = 0;
-    rooms.forEach(function (r) { online += r.online + (focusId === r.id ? 1 : 0); });
-    var room = focusId ? findRoom(focusId) : null;
-    els.statOnline.textContent = String(online);
-    els.statFocus.textContent = room ? room.name : '未开始';
-    els.statDone.textContent = focusStats.sessions + ' 次 · ' + focusStats.minutes + ' 分钟';
+    if (!focusId) {
+      els.statOnline.textContent = '—';
+      els.statFocus.textContent = '未开始';
+      els.statDone.textContent = '—';
+      return;
+    }
+    var room = findRoom(focusId);
+    var users = getOnlineUsers();
+    els.statOnline.textContent = String(users.length);
+    els.statFocus.textContent = room ? room.name : '—';
+    var self = null;
+    for (var i = 0; i < users.length; i++) if (isSelf(users[i])) { self = users[i]; break; }
+    if (self) els.statDone.textContent = fmtHms(Math.max(0, Math.floor((Date.now() - self.joined_at) / 1000)));
   }
 
   function startTicker() {
     if (ticker) return;
     ticker = setInterval(tick, 1000);
+    tick();
   }
 
   function stopTicker() {
@@ -294,53 +872,48 @@
 
   function tick() {
     if (!focusId) { stopTicker(); return; }
-    var room = findRoom(focusId);
-    if (!room) { stopTicker(); return; }
-    room.remaining -= 1;
-    if (room.remaining <= 0) {
-      // 倒计时结束：记入演示统计并回到空闲态
-      focusStats.sessions += 1;
-      focusStats.minutes += room.minutes;
-      focusId = null;
-      stopTicker();
-      room.remaining = room.fullSeconds;
-      syncRoom(room, '专注完成 +' + room.minutes + ' 分钟（演示）');
-      var ref = roomRefs[room.id];
-      if (ref) {
-        ref.card.classList.add('is-done');
-        setTimeout(function () { ref.card.classList.remove('is-done'); }, 2600);
-      }
-      renderRoomSummary();
-      return;
-    }
-    var r = roomRefs[room.id];
-    if (r) r.timer.textContent = fmtClock(room.remaining);
+    refreshElapsed();
   }
 
-  function toggleRoom(id) {
-    var room = findRoom(id);
-    if (!room) return;
-    if (focusId === id) {
-      room.remaining = room.fullSeconds;
-      focusId = null;
-      stopTicker();
-      syncRoom(room);
-      renderRoomSummary();
-      return;
-    }
-    if (focusId) {
-      var prev = findRoom(focusId);
-      focusId = null; // 先置空，syncRoom 才会把上一个房间按“已退出”重绘
-      if (prev) {
-        prev.remaining = prev.fullSeconds;
-        syncRoom(prev);
+  function setTaskMsg(msg) {
+    if (els.taskMsg) els.taskMsg.textContent = msg || '';
+  }
+
+  function saveTask() {
+    if (!focusId || !els.taskInput) return;
+    var room = findRoom(focusId);
+    var val = cleanStr(els.taskInput.value, 40) || (room ? room.task : '自习中');
+    rt.task = val;
+    els.taskInput.value = val;
+
+    // 立即更新自己的卡片，随后再广播最新 presence
+    rt.users = rt.users.map(function (m) {
+      return isSelf(m) ? { user_id: m.user_id, name: m.name, task: val, joined_at: m.joined_at } : m;
+    });
+    renderMembers();
+
+    if (rt.channel && rt.subscribed && rt.status === 'connected') {
+      try {
+        rt.tracked = true;
+        var p = rt.channel.track(buildPresence());
+        if (p && typeof p.then === 'function') {
+          p.then(function (res) {
+            if (!focusId) return;
+            setTaskMsg(res === 'ok' ? '任务已更新，同桌可见' : '任务已保存（实时同步失败，仅本地）');
+          }).catch(function () {
+            if (focusId) setTaskMsg('任务已保存（实时同步失败，仅本地）');
+          });
+        } else {
+          setTaskMsg('任务已更新，同桌可见');
+        }
+      } catch (_) {
+        setTaskMsg('任务已保存（实时同步失败，仅本地）');
       }
+    } else if (rt.channel && rt.status === 'connecting') {
+      setTaskMsg('任务已保存，连接成功后自动同步');
+    } else {
+      setTaskMsg('任务已保存（本地模式，仅自己可见）');
     }
-    room.remaining = room.fullSeconds;
-    focusId = id;
-    syncRoom(room);
-    startTicker();
-    renderRoomSummary();
   }
 
   /* ================= 学习晒图 ================= */
@@ -553,8 +1126,16 @@
     });
 
     els.roomGrid.addEventListener('click', function (e) {
-      var btn = e.target.closest('[data-bs-act="toggle"]');
-      if (btn) toggleRoom(btn.dataset.room);
+      var btn = e.target.closest('[data-bs-act="enter"]');
+      if (btn) enterRoom(btn.dataset.room);
+    });
+
+    els.roomBack.addEventListener('click', function () { exitRoom(); });
+    els.roomExit.addEventListener('click', function () { exitRoom(); });
+    els.rtRetry.addEventListener('click', function () { retryRealtime(); });
+    els.taskSave.addEventListener('click', saveTask);
+    els.taskInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); saveTask(); }
     });
 
     els.postGrid.addEventListener('click', function (e) {
@@ -600,8 +1181,7 @@
     rooms = ROOM_PRESET.map(function (r) {
       return {
         id: r.id, name: r.name, subject: r.subject, tone: r.tone,
-        place: r.place, online: r.online, minutes: r.minutes, task: r.task,
-        fullSeconds: r.minutes * 60, remaining: r.minutes * 60
+        place: r.place, minutes: r.minutes, task: r.task
       };
     });
     posts = POST_PRESET.map(function (p) {
@@ -614,13 +1194,27 @@
     vents = VENT_PRESET.map(function (v) { return { id: v.id, name: v.name, tag: v.tag, time: v.time, text: v.text }; });
     radioFilter = '全部';
     focusId = null;
-    focusStats = { sessions: 0, minutes: 0 };
-    roomRefs = {};
+    memberRefs = {};
     postRefs = {};
 
     host.innerHTML = skeleton();
     els = {
+      roomLobby: host.querySelector('#bsRoomLobby'),
       roomGrid: host.querySelector('#bsRoomGrid'),
+      roomView: host.querySelector('#bsRoomView'),
+      inroomOnline: host.querySelector('#bsInroomOnline'),
+      inroomSubject: host.querySelector('#bsInroomSubject'),
+      inroomName: host.querySelector('#bsInroomName'),
+      inroomMeta: host.querySelector('#bsInroomMeta'),
+      roomBack: host.querySelector('#bsRoomBack'),
+      roomExit: host.querySelector('#bsRoomExit'),
+      memberGrid: host.querySelector('#bsMemberGrid'),
+      taskInput: host.querySelector('#bsRoomTaskInput'),
+      taskSave: host.querySelector('#bsRoomTaskSave'),
+      taskMsg: host.querySelector('#bsRoomTaskMsg'),
+      rtBanner: host.querySelector('#bsRtBanner'),
+      rtText: host.querySelector('#bsRtText'),
+      rtRetry: host.querySelector('#bsRtRetry'),
       postGrid: host.querySelector('#bsPostGrid'),
       ventChips: host.querySelector('#bsVentChips'),
       ventList: host.querySelector('#bsVentList'),
@@ -639,19 +1233,36 @@
     renderRooms();
     renderPosts();
     renderVents(null);
-    renderRoomSummary();
+    renderStats();
+    renderRtBanner();
     updateVentCount();
     updateTabCounts();
     bindEvents();
+    showLobbyView();
     switchTab(activeTab);
     mounted = true;
   }
 
   function open() {
     if (!mounted) mount();
+    active = true;
+    if (!focusId) showLobbyView();
     switchTab(activeTab);
-    renderRoomSummary();
+    renderStats();
+    renderRtBanner();
+    loadConfig(false).then(function () { if (active) renderRtBanner(); });
   }
 
-  window.BuddySpace = { open: open };
+  // 离开伴学空间视图（组件卸载）：退出房间并清理频道与计时器
+  function close() {
+    active = false;
+    if (!mounted) return;
+    if (focusId || rt.channel) exitRoom();
+  }
+
+  window.addEventListener('pagehide', function () {
+    if (focusId || rt.channel) exitRoom();
+  });
+
+  window.BuddySpace = { open: open, close: close };
 })();

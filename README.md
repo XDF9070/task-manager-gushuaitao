@@ -95,7 +95,7 @@ npm start
 > |---|---|---|
 > | `SUPABASE_URL` | ✅ | Supabase 项目地址 |
 > | `SUPABASE_SERVICE_ROLE_KEY` | ✅ | **仅服务端**，可绕过 RLS；绝不可出现在前端、仓库、响应里 |
-> | `SUPABASE_ANON_KEY` | ⚠️ 过渡 | RLS 收紧后 anon 对业务表无任何权限，只配它会导致数据库读写被拒 |
+> | `SUPABASE_ANON_KEY` | ⚠️ 过渡 / Realtime | 可发布密钥（`sb_publishable_…` 或 anon key）。**仅用于浏览器端云自习室的 Realtime Presence 公共频道**（真实在线人数与同桌计时）；RLS 收紧后对业务表无权限，不能替代 `SUPABASE_SERVICE_ROLE_KEY`。不配置时云自习室自动降级为本地单人计时 |
 > | `SITE_PASSWORD` | ✅ 生产必填 | 未配置时生产环境会直接 503 拒绝服务（fail-closed） |
 > | `AI_API_KEY` / `DEEPSEEK_API_KEY` | 可选 | 不配则 `/api/ai/chat` 返回 503 `NO_AI_KEY`，其它功能不受影响 |
 > | `TRUST_PROXY` | 可选 | 可信代理跳数；Vercel 默认按 1 跳，本地默认 0（完全忽略 X-Forwarded-For） |

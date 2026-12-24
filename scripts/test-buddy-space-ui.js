@@ -1,14 +1,16 @@
 /* ============================================================
-   伴学空间（Demo）界面验收（本地替身 + headless Chrome）
+   伴学空间界面验收（本地替身 + Realtime 替身 + headless Chrome）
    ------------------------------------------------------------
    覆盖：
-     · 侧边栏新增「伴学空间（Demo）」入口与单页三合一视图
-     · 云自习室：4 个房间卡片、进入/退出专注、倒计时递减、同时只专注一个
+     · 侧边栏「伴学空间（Demo）」入口与单页三合一视图
+     · 云自习室 Realtime Presence：study-room:<roomId> 频道、track 载荷、
+       真实在线人数 onlineUsers.length、1 秒定时器 HH:MM:SS 同桌计时
+     · 多成员加入/离开、任务更新重 track、退出/离开视图时 untrack + removeChannel
+     · 降级兜底：未配置公共密钥、未登录、连接失败/重连失败后本地单人计时
      · 学习晒图：本地点赞 +1 / 取消、评论本地追加（无 XSS）
      · 树洞对讲机：标签筛选、空内容拦截、本地投递吐槽（无 XSS）
-     · 全程不发起任何 fetch 请求（演示数据只在内存）
      · 顶部 Tab/按钮 nowrap + flex-shrink:0、数字 tabular-nums、多宽度无横向溢出
-     · 刷新后仍停留在伴学空间且数据恢复初始态；原有视图仍可正常切换
+     · 刷新后仍停留在伴学空间且演示数据恢复初始态；原有视图仍可正常切换
    截图保存到 output/buddy/
    运行：node scripts/test-buddy-space-ui.js
    ============================================================ */
@@ -41,6 +43,181 @@ function check(name, cond, detail) {
     failures.push(name + (detail !== undefined ? ' :: ' + JSON.stringify(detail) : ''));
     console.log('  FAIL  ' + name + (detail !== undefined ? ' :: ' + JSON.stringify(detail) : ''));
   }
+}
+
+function hmsSeconds(text) {
+  const m = /(\d{2}):(\d{2}):(\d{2})/.exec(String(text || ''));
+  return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : -1;
+}
+
+// 等待 1 秒定时器把文本刷新成新值（最多等 timeout，避免与 interval 相位差导致偶发误判）
+async function waitTextChange(evaluate, expr, prev, timeout = 3000) {
+  const start = Date.now();
+  let cur = prev;
+  while (Date.now() - start < timeout) {
+    await sleep(150);
+    cur = await evaluate(expr);
+    if (cur !== prev) break;
+  }
+  return cur;
+}
+
+/* ---------- 注入到页面：Supabase Realtime Presence 替身 ---------- */
+function installFakeRealtime() {
+  var server = {};
+  var channels = [];
+  var clients = [];
+  var globalNextFail = '';
+
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+
+  function emitSync(topic) {
+    channels.forEach(function (ch) {
+      if (ch.topic !== topic || ch.status !== 'SUBSCRIBED') return;
+      if (typeof ch.syncCb === 'function') {
+        try { ch.syncCb(); } catch (e) { window.__fakeSyncErr = String(e); }
+      }
+    });
+  }
+
+  function makeChannel(client, topic, opts) {
+    var key = opts && opts.config && opts.config.presence && opts.config.presence.key
+      ? String(opts.config.presence.key) : '';
+    var ch = {
+      topic: topic, key: key, opts: opts,
+      status: 'INIT', syncCb: null, subscribeCb: null,
+      trackCalls: [], untrackCalls: 0, removed: false, timer: null
+    };
+    ch.on = function (type, filter, cb) {
+      if (type === 'presence' && filter && filter.event === 'sync') ch.syncCb = cb;
+      return ch;
+    };
+    ch.subscribe = function (cb) {
+      ch.subscribeCb = cb;
+      ch.timer = setTimeout(function () {
+        if (ch.removed) return;
+        if (client.__nextFail === 'channelError') {
+          client.__nextFail = '';
+          ch.status = 'CHANNEL_ERROR';
+          cb('CHANNEL_ERROR');
+          return;
+        }
+        ch.status = 'SUBSCRIBED';
+        cb('SUBSCRIBED');
+      }, 15);
+      return ch;
+    };
+    ch.track = function (meta) {
+      ch.trackCalls.push(clone(meta));
+      if (client.__nextFail === 'trackError') {
+        client.__nextFail = '';
+        return Promise.resolve('error');
+      }
+      if (!server[topic]) server[topic] = {};
+      var k = ch.key || ('anon-' + channels.length);
+      server[topic][k] = [Object.assign({ presence_ref: k + '-ref' }, meta)];
+      setTimeout(function () { emitSync(topic); }, 0);
+      return Promise.resolve('ok');
+    };
+    ch.untrack = function () {
+      ch.untrackCalls += 1;
+      if (server[topic] && ch.key && server[topic][ch.key]) {
+        delete server[topic][ch.key];
+        setTimeout(function () { emitSync(topic); }, 0);
+      }
+      return Promise.resolve('ok');
+    };
+    ch.presenceState = function () { return clone(server[topic] || {}); };
+    ch.unsubscribe = function () {
+      ch.removed = true;
+      if (ch.timer) clearTimeout(ch.timer);
+      ch.status = 'CLOSED';
+      return Promise.resolve('ok');
+    };
+    channels.push(ch);
+    return ch;
+  }
+
+  function createClient(url, key, options) {
+    var client = {
+      url: url, key: key, options: options, removed: [],
+      __nextFail: globalNextFail,
+      channel: function (topic, opts) { return makeChannel(client, topic, opts); },
+      removeChannel: function (ch) {
+        client.removed.push(ch.topic);
+        ch.removed = true;
+        if (ch.timer) clearTimeout(ch.timer);
+        if (server[ch.topic] && ch.key && server[ch.topic][ch.key]) delete server[ch.topic][ch.key];
+        ch.status = 'CLOSED';
+        setTimeout(function () { emitSync(ch.topic); }, 0);
+        return Promise.resolve('ok');
+      }
+    };
+    clients.push(client);
+    return client;
+  }
+
+  window.supabase = { createClient: createClient };
+  window.__fakeRealtime = {
+    server: server,
+    channels: channels,
+    clients: clients,
+    addMember: function (topic, key, meta) {
+      if (!server[topic]) server[topic] = {};
+      server[topic][key] = [Object.assign({ presence_ref: key + '-ref' }, meta)];
+      emitSync(topic);
+    },
+    removeMember: function (topic, key) {
+      if (server[topic]) delete server[topic][key];
+      emitSync(topic);
+    },
+    setFail: function (mode) {
+      globalNextFail = mode || '';
+      clients.forEach(function (c) { c.__nextFail = globalNextFail; });
+    },
+    snapshot: function () {
+      return channels.map(function (ch) {
+        return {
+          topic: ch.topic, key: ch.key, status: ch.status, removed: ch.removed,
+          tracked: !!(server[ch.topic] && ch.key && server[ch.topic][ch.key]),
+          tracks: ch.trackCalls.length, untracks: ch.untrackCalls,
+          lastTrack: ch.trackCalls.length ? ch.trackCalls[ch.trackCalls.length - 1] : null,
+          presenceKey: ch.opts && ch.opts.config && ch.opts.config.presence ? ch.opts.config.presence.key : null
+        };
+      });
+    }
+  };
+  return true;
+}
+
+/* ---------- 注入到页面：/api/realtime/config 降级响应 ---------- */
+function installConfigFallback(mode) {
+  var realFetch = window.fetch;
+  window.__cfgFetchCount = 0;
+  window.fetch = function (input, init) {
+    var url = String(input);
+    if (url.indexOf('/api/realtime/config') >= 0) {
+      window.__cfgFetchCount += 1;
+      var body;
+      if (mode === 'no_key') {
+        body = {
+          success: true, authenticated: true, realtimeConfigured: false,
+          user: { id: 'u-fallback', name: '顾帅涛' },
+          realtime: { enabled: false, url: '', anonKey: '', reason: 'PUBLIC_KEY_MISSING' }
+        };
+      } else {
+        body = {
+          success: true, authenticated: false, realtimeConfigured: true, user: null,
+          realtime: { enabled: false, url: '', anonKey: '', reason: 'NOT_LOGGED_IN' }
+        };
+      }
+      return Promise.resolve(new Response(JSON.stringify(body), {
+        status: 200, headers: { 'Content-Type': 'application/json' }
+      }));
+    }
+    return realFetch.apply(this, arguments);
+  };
+  return true;
 }
 
 function getJSON(p) {
@@ -78,7 +255,7 @@ async function main() {
 
   const appEnv = Object.assign({}, process.env, {
     PORT: String(APP_PORT), VERCEL: '1', NODE_ENV: 'test', TRUST_PROXY: 'false',
-    SUPABASE_URL: MOCK, SUPABASE_SERVICE_ROLE_KEY: 'test-service-role', SUPABASE_ANON_KEY: '',
+    SUPABASE_URL: MOCK, SUPABASE_SERVICE_ROLE_KEY: 'test-service-role', SUPABASE_ANON_KEY: 'test-anon-key',
     SESSION_SECRET: 'test-session-secret-0123456789', SITE_PASSWORD: 'test1234',
     VISITOR_AUTH_ENABLED: '1', ADMIN_VISITOR_NAMES: '顾帅涛', AI_API_KEY: '', DEEPSEEK_API_KEY: ''
   });
@@ -142,12 +319,22 @@ async function main() {
       const r = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
       fs.writeFileSync(path.join(SHOTS, name), Buffer.from(r.data, 'base64'));
     };
+    const leaveBuddyToTasks = async () => {
+      await evaluate(`(() => {
+        const b = document.querySelector('.nav-item[data-nav="tasks"]');
+        if (b) b.click();
+        return true;
+      })()`);
+      await sleep(250);
+    };
 
     await send('Page.enable');
     await send('Runtime.enable');
     await viewport(1366, 900);
 
-    // ---------- 登录 ----------
+    // ============================================================
+    // [A] 登录并打开伴学空间（注入 Realtime 替身）
+    // ============================================================
     console.log('\n[A] 登录并打开伴学空间');
     await nav(APP + '/login');
     const loginRes = await evaluate(`fetch('/api/login', {
@@ -157,7 +344,6 @@ async function main() {
     check('管理员登录成功', loginRes === true);
     await nav(APP + '/');
 
-    // 监听后续所有 fetch（验证演示交互不发请求）
     await evaluate(`(() => {
       window.__fetchUrls = [];
       if (!window.__fetchSpied) {
@@ -172,15 +358,18 @@ async function main() {
     })()`);
 
     const entry = await evaluate(`(() => {
+      window.__realSupabaseGlobal = !!(window.supabase && typeof window.supabase.createClient === 'function');
+      (${installFakeRealtime.toString()})();
       const btn = document.querySelector('.nav-item[data-nav="buddy"]');
       if (!btn) return null;
       const groupTitle = btn.previousElementSibling ? btn.previousElementSibling.textContent.trim() : '';
       btn.click();
-      return { text: btn.textContent.trim(), cls: btn.className, groupTitle };
+      return { text: btn.textContent.trim(), cls: btn.className, groupTitle, realSdk: window.__realSupabaseGlobal };
     })()`);
     check('侧边栏存在「伴学空间（Demo）」入口', !!entry && entry.text === '伴学空间（Demo）', entry);
     check('入口位于「学习陪伴」分组下', !!entry && entry.groupTitle === '学习陪伴', entry);
-    await sleep(600);
+    check('页面已加载本地 supabase-js UMD（window.supabase.createClient 可用）', !!entry && entry.realSdk === true, entry);
+    await sleep(500);
 
     const opened = await evaluate(`(() => {
       const v = document.getElementById('viewBuddy');
@@ -207,103 +396,582 @@ async function main() {
       opened.tabs.length === 3 && opened.tabs[0].startsWith('room:云自习室') && opened.tabs[1].startsWith('gallery:学习晒图') && opened.tabs[2].startsWith('radio:树洞对讲机'), opened.tabs);
     check('默认停在云自习室 Tab', opened.activeTab === 'room', opened.activeTab);
 
-    // ---------- 云自习室 ----------
-    console.log('\n[B] 云自习室：房间卡片与专注联动');
-    const roomsInit = await evaluate(`(() => {
-      const cards = [...document.querySelectorAll('#bsRoomGrid .bs-room')];
-      return cards.map(c => ({
-        subject: c.querySelector('.bs-subject').textContent.trim(),
-        online: c.querySelector('.bs-online b').textContent.trim(),
-        timer: c.querySelector('.bs-timer').textContent.trim(),
-        btn: c.querySelector('[data-bs-act="toggle"]').textContent.trim(),
-        hintLabel: c.querySelector('.bs-task-label').textContent.trim(),
-        task: c.querySelector('.bs-task-name').textContent.trim(),
-        state: c.querySelector('.bs-room-state').textContent.trim()
-      }));
-    })()`);
-    check('云自习室渲染 4 个房间卡片', roomsInit.length === 4, roomsInit.length);
-    check('每张卡片都有科目、在线人数、倒计时、进入按钮与绑定任务提示',
-      roomsInit.every(r => r.subject && /^\d+$/.test(r.online) && /^\d{2}:\d{2}$/.test(r.timer) && r.btn === '进入专注' && r.hintLabel === '当前绑定任务' && r.task.length > 0),
-      roomsInit);
-    check('倒计时为预设分钟数（25 / 45 / 50 / 30）',
-      roomsInit.map(r => r.timer).join(',') === '25:00,45:00,50:00,30:00', roomsInit.map(r => r.timer));
-    await shot('01-room-1366.png');
-
-    const beforeEnter = await evaluate(`(() => {
-      const card = document.querySelector('#bsRoomGrid .bs-room[data-room="math"]');
-      const btn = card.querySelector('[data-bs-act="toggle"]');
-      window.__mathOnline0 = Number(card.querySelector('.bs-online b').textContent);
-      window.__mathTimer0 = card.querySelector('.bs-timer').textContent;
-      const statOnline0 = document.getElementById('bsStatOnline').textContent;
-      btn.click();
-      return { online0: window.__mathOnline0, timer0: window.__mathTimer0, statOnline0 };
-    })()`);
-    await sleep(1350);
-    const inFocus = await evaluate(`(() => {
-      const card = document.querySelector('#bsRoomGrid .bs-room[data-room="math"]');
-      const btn = card.querySelector('[data-bs-act="toggle"]');
-      const arrow = getComputedStyle(btn);
+    // ============================================================
+    // [B] 云自习室大厅：不再展示假人数，等待进入房间才建频道
+    // ============================================================
+    console.log('\n[B] 云自习室大厅');
+    const lobby = await evaluate(`(() => {
+      const v = document.getElementById('viewBuddy');
+      const cards = [...v.querySelectorAll('#bsRoomGrid .bs-room')];
       return {
-        cls: card.className,
-        btn: btn.textContent.trim(),
-        pressed: btn.getAttribute('aria-pressed'),
-        online: Number(card.querySelector('.bs-online b').textContent),
-        timer: card.querySelector('.bs-timer').textContent,
-        hintLabel: card.querySelector('.bs-task-label').textContent.trim(),
-        task: card.querySelector('.bs-task-name').textContent.trim(),
-        state: card.querySelector('.bs-room-state').textContent.trim(),
-        statFocus: document.getElementById('bsStatFocus').textContent.trim(),
+        count: cards.length,
+        cards: cards.map(c => ({
+          subject: c.querySelector('.bs-subject').textContent.trim(),
+          onlineText: c.querySelector('.bs-online').textContent.replace(/\\s+/g, ' ').trim(),
+          timer: c.querySelector('.bs-timer').textContent.trim(),
+          state: c.querySelector('.bs-room-state').textContent.trim(),
+          btn: c.querySelector('[data-bs-act="enter"]').textContent.trim(),
+          hintLabel: c.querySelector('.bs-task-label').textContent.trim(),
+          task: c.querySelector('.bs-task-name').textContent.trim()
+        })),
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
+        retryHidden: document.getElementById('bsRtRetry').hidden,
         statOnline: document.getElementById('bsStatOnline').textContent.trim(),
-        btnNoWrap: arrow.whiteSpace,
-        btnShrink: arrow.flexShrink
+        statFocus: document.getElementById('bsStatFocus').textContent.trim(),
+        statDone: document.getElementById('bsStatDone').textContent.trim(),
+        lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+        roomHidden: document.getElementById('bsRoomView').hidden,
+        channels: window.__fakeRealtime.channels.length,
+        fetchUrls: window.__fetchUrls.slice()
       };
     })()`);
-    check('点击进入专注后按钮变为「退出专注」',
-      inFocus.btn === '退出专注' && inFocus.pressed === 'true', inFocus);
-    check('卡片进入专注态并高亮绑定任务',
-      inFocus.cls.indexOf('is-focus') >= 0 && inFocus.hintLabel === '正在专注' && inFocus.task.length > 0 && /专注中/.test(inFocus.state), inFocus);
-    check('专注中在线人数 +1（含我）', inFocus.online === beforeEnter.online0 + 1, { before: beforeEnter.online0, after: inFocus.online });
-    check('倒计时在 1 秒后开始递减', inFocus.timer !== beforeEnter.timer0, { before: beforeEnter.timer0, after: inFocus.timer });
-    check('顶部统计显示当前专注房间', inFocus.statFocus === '高数自习室', inFocus.statFocus);
-    check('在线总人数同步 +1', Number(inFocus.statOnline) === Number(beforeEnter.statOnline0) + 1, { before: beforeEnter.statOnline0, after: inFocus.statOnline });
-    await shot('02-room-focus-1366.png');
+    check('云自习室渲染 4 个房间卡片', lobby.count === 4, lobby.count);
+    check('每张卡片都有科目、实时在线标识、目标时长、进入按钮与绑定任务',
+      lobby.cards.every(c => c.subject && c.onlineText === '实时在线' && /^\d{2}:\d{2}$/.test(c.timer) && c.btn === '进入专注' && c.hintLabel === '当前绑定任务' && c.task.length > 0),
+      lobby.cards);
+    check('卡片不再显示预设假人数（42/28/35/19 均不存在）',
+      lobby.cards.every(c => !/\d/.test(c.onlineText)) &&
+      [42, 28, 35, 19].every(n => !lobby.cards.some(c => c.onlineText.indexOf(String(n)) >= 0)),
+      lobby.cards.map(c => c.onlineText));
+    check('房间目标时长正确（25:00 / 45:00 / 50:00 / 30:00）',
+      lobby.cards.map(c => c.timer).join(',') === '25:00,45:00,50:00,30:00', lobby.cards.map(c => c.timer));
+    check('每张卡片标注对应目标分钟数',
+      lobby.cards.map(c => c.state).join(',') === '目标 25 分钟,目标 45 分钟,目标 50 分钟,目标 30 分钟', lobby.cards.map(c => c.state));
+    check('进入前不创建任何 Realtime 频道', lobby.channels === 0, lobby.channels);
+    check('配置接口返回后顶部状态为「实时服务就绪」且不显示重试',
+      lobby.bannerState === 'ok' && lobby.bannerText.indexOf('实时服务就绪') >= 0 && lobby.retryHidden === true,
+      { state: lobby.bannerState, text: lobby.bannerText, retryHidden: lobby.retryHidden });
+    check('未进入房间时统计为占位（在线 — / 未开始 / 时长 —）',
+      lobby.statOnline === '—' && lobby.statFocus === '未开始' && lobby.statDone === '—',
+      { online: lobby.statOnline, focus: lobby.statFocus, done: lobby.statDone });
+    check('大厅显示、房间内页隐藏', lobby.lobbyHidden === false && lobby.roomHidden === true, lobby);
+    check('仅发起 1 次 /api/realtime/config 请求',
+      lobby.fetchUrls.length === 1 && lobby.fetchUrls[0].indexOf('/api/realtime/config') >= 0, lobby.fetchUrls);
+    await shot('01-room-lobby-1366.png');
 
-    const switched = await evaluate(`(async () => {
-      document.querySelector('#bsRoomGrid .bs-room[data-room="english"] [data-bs-act="toggle"]').click();
-      const math = document.querySelector('#bsRoomGrid .bs-room[data-room="math"]');
-      const eng = document.querySelector('#bsRoomGrid .bs-room[data-room="english"]');
+    // ============================================================
+    // [C] 进入房间：频道订阅 / track / 房间内页 / 同桌计时
+    // ============================================================
+    console.log('\n[C] 进入房间：Presence 订阅与同桌计时');
+    await evaluate(`(() => {
+      window.__enterClickAt = Date.now();
+      document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click();
+      return true;
+    })()`);
+    await sleep(240);
+    const inroom = await evaluate(`(() => {
+      const cards = [...document.querySelectorAll('#bsMemberGrid .bs-member')];
+      const snap = window.__fakeRealtime.snapshot();
       return {
-        mathBtn: math.querySelector('[data-bs-act="toggle"]').textContent.trim(),
-        mathFocus: math.classList.contains('is-focus'),
-        mathTimer: math.querySelector('.bs-timer').textContent.trim(),
-        mathOnline: Number(math.querySelector('.bs-online b').textContent),
-        engBtn: eng.querySelector('[data-bs-act="toggle"]').textContent.trim(),
-        engFocus: eng.classList.contains('is-focus'),
+        lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+        viewHidden: document.getElementById('bsRoomView').hidden,
+        name: document.getElementById('bsInroomName').textContent.trim(),
+        subject: document.getElementById('bsInroomSubject').textContent.trim(),
+        meta: document.getElementById('bsInroomMeta').textContent.trim(),
+        inroomOnline: document.getElementById('bsInroomOnline').textContent.trim(),
+        statOnline: document.getElementById('bsStatOnline').textContent.trim(),
+        statFocus: document.getElementById('bsStatFocus').textContent.trim(),
+        statDone: document.getElementById('bsStatDone').textContent.trim(),
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
+        retryHidden: document.getElementById('bsRtRetry').hidden,
+        members: cards.map(c => ({
+          uid: c.dataset.uid,
+          avatar: c.querySelector('.bs-avatar-lg').textContent.trim(),
+          name: c.querySelector('.bs-member-nick').textContent.trim(),
+          me: !!c.querySelector('.bs-me-tag'),
+          task: c.querySelector('.bs-member-task').textContent.trim(),
+          elapsed: c.querySelector('.bs-elapsed').textContent.trim(),
+          goal: c.querySelector('.bs-member-goal').textContent.trim(),
+          state: c.querySelector('.bs-member-state').textContent.trim()
+        })),
+        snap,
+        serverKeys: Object.keys(window.__fakeRealtime.server['study-room:math'] || {}),
+        taskInput: document.getElementById('bsRoomTaskInput').value,
+        clickAt: window.__enterClickAt
+      };
+    })()`);
+    const firstCh = inroom.snap[0] || {};
+    const firstTrack = firstCh.lastTrack || {};
+    const firstJoinedAt = firstTrack.joined_at || 0;
+    check('点击进入专注后切到房间内页（大厅隐藏）', inroom.lobbyHidden === true && inroom.viewHidden === false, inroom);
+    check('房间内页显示房间名、科目、目标与频道名',
+      inroom.name === '高数自习室' && inroom.subject === '高等数学' &&
+      inroom.meta.indexOf('目标 25 分钟') >= 0 && inroom.meta.indexOf('study-room:math') >= 0, inroom);
+    check('使用 supabase.channel("study-room:math") 创建唯一频道',
+      inroom.snap.length === 1 && firstCh.topic === 'study-room:math', inroom.snap);
+    check('频道订阅成功且 presence key 为当前用户 id',
+      firstCh.status === 'SUBSCRIBED' && firstCh.tracked === true && !!firstCh.presenceKey && firstCh.presenceKey === firstTrack.user_id,
+      firstCh);
+    check('进入房间 track 载荷为 { user_id, name, task, joined_at }',
+      firstTrack.user_id === firstCh.presenceKey && firstTrack.name === '顾帅涛' &&
+      firstTrack.task === '订正高数第三章错题' && typeof firstTrack.joined_at === 'number' &&
+      Math.abs(firstTrack.joined_at - inroom.clickAt) < 4000, firstTrack);
+    check('服务端（替身）Presence 已登记本人且在线人数为 1',
+      inroom.serverKeys.length === 1 && inroom.inroomOnline === '1' && inroom.statOnline === '1', inroom);
+    check('房间内页展示本人成员卡片（首字母/昵称/任务/我标签）',
+      inroom.members.length === 1 && inroom.members[0].avatar === '顾' && inroom.members[0].name === '顾帅涛' &&
+      inroom.members[0].me === true && inroom.members[0].task.indexOf('订正高数第三章错题') >= 0 &&
+      inroom.members[0].state === '我已进入专注', inroom.members);
+    check('成员卡片显示「已专注 HH:MM:SS」且从 0 开始',
+      /^已专注 00:00:0\d$/.test(inroom.members[0].elapsed) && inroom.members[0].goal === '目标 25 分钟', inroom.members[0]);
+    check('顶部统计同步显示房间名与我的专注时长',
+      inroom.statFocus === '高数自习室' && /^00:00:0\d$/.test(inroom.statDone), inroom);
+    check('实时状态条显示已连接与真实在线人数',
+      inroom.bannerState === 'ok' && inroom.bannerText.indexOf('study-room:math') >= 0 &&
+      inroom.bannerText.indexOf('在线 1 人') >= 0 && inroom.retryHidden === true, inroom.bannerText);
+    check('我的专注任务输入框预填房间绑定任务', inroom.taskInput === '订正高数第三章错题', inroom.taskInput);
+    await shot('02-inroom-1366.png');
+
+    const elapsed1 = inroom.members[0].elapsed;
+    const statDone1 = inroom.statDone;
+    const elapsed2Text = await waitTextChange(evaluate,
+      "document.querySelector('#bsMemberGrid .bs-member .bs-elapsed').textContent.trim()", elapsed1);
+    const elapsed2 = await evaluate(`(() => ({
+      elapsed: document.querySelector('#bsMemberGrid .bs-member .bs-elapsed').textContent.trim(),
+      statDone: document.getElementById('bsStatDone').textContent.trim()
+    }))()`);
+    check('1 秒定时器驱动「已专注」递增（HH:MM:SS）',
+      elapsed2Text !== elapsed1 && hmsSeconds(elapsed2.elapsed) >= hmsSeconds(elapsed1) + 1 && hmsSeconds(elapsed2.statDone) >= hmsSeconds(statDone1) + 1,
+      { elapsed1, elapsed2 });
+
+    // ============================================================
+    // [D] 多人 Presence：加入 / 离开 / XSS / 更新任务 / 退出清理
+    // ============================================================
+    console.log('\n[D] 多人 Presence 与退出清理');
+    const otherJoin = await evaluate(`(() => {
+      window.__otherJoinedAt = Date.now() - 3725000;
+      window.__fakeRealtime.addMember('study-room:math', 'u_lin', {
+        user_id: 'u_lin', name: '小林同学', task: '刷二叉树遍历 3 道题', joined_at: window.__otherJoinedAt
+      });
+      const cards = [...document.querySelectorAll('#bsMemberGrid .bs-member')];
+      const c = cards[1];
+      return {
+        n: cards.length,
+        names: cards.map(x => x.querySelector('.bs-member-nick').textContent.trim()),
+        meFlags: cards.map(x => !!x.querySelector('.bs-me-tag')),
+        other: c ? {
+          avatar: c.querySelector('.bs-avatar-lg').textContent.trim(),
+          name: c.querySelector('.bs-member-nick').textContent.trim(),
+          task: c.querySelector('.bs-member-task').textContent.trim(),
+          elapsed: c.querySelector('.bs-elapsed').textContent.trim(),
+          goal: c.querySelector('.bs-member-goal').textContent.trim(),
+          goalDone: c.querySelector('.bs-member-goal').classList.contains('is-done')
+        } : null,
+        inroomOnline: document.getElementById('bsInroomOnline').textContent.trim(),
+        statOnline: document.getElementById('bsStatOnline').textContent.trim(),
+        bannerText: document.getElementById('bsRtText').textContent.trim()
+      };
+    })()`);
+    check('其他同学加入后成员列表变为 2 人（我在前，按 joined_at 排序）',
+      otherJoin.n === 2 && otherJoin.names.join(',') === '顾帅涛,小林同学' &&
+      otherJoin.meFlags.join(',') === 'true,false', otherJoin);
+    check('同桌卡片显示首字母头像、昵称、正在做的任务',
+      !!otherJoin.other && otherJoin.other.avatar === '小' && otherJoin.other.name === '小林同学' &&
+      otherJoin.other.task.indexOf('刷二叉树遍历 3 道题') >= 0, otherJoin.other);
+    check('同桌按 joined_at 计算已专注时长（超过 1 小时：01:02:0x）并标记达成目标',
+      !!otherJoin.other && hmsSeconds(otherJoin.other.elapsed) >= 3725 &&
+      otherJoin.other.elapsed.indexOf('已专注 01:02:0') === 0 &&
+      otherJoin.other.goal === '已达成目标 25 分钟' && otherJoin.other.goalDone === true, otherJoin.other);
+    check('在线人数改为真实 onlineUsers.length（2 人，房间内页/顶部统计/状态条一致）',
+      otherJoin.inroomOnline === '2' && otherJoin.statOnline === '2' &&
+      otherJoin.bannerText.indexOf('在线 2 人') >= 0, otherJoin);
+
+    const otherElapsed1 = otherJoin.other.elapsed;
+    const otherElapsed2 = await waitTextChange(evaluate,
+      "(() => { const cards = [...document.querySelectorAll('#bsMemberGrid .bs-member')]; const c = cards[1]; return c ? c.querySelector('.bs-elapsed').textContent.trim() : ''; })()",
+      otherElapsed1);
+    check('同桌的「已专注」也每秒实时递增',
+      otherElapsed2 !== otherElapsed1 && hmsSeconds(otherElapsed2) >= hmsSeconds(otherElapsed1) + 1, { otherElapsed1, otherElapsed2 });
+
+    const xssJoin = await evaluate(`(() => {
+      window.__xssRt = undefined;
+      window.__fakeRealtime.addMember('study-room:math', 'u_xss', {
+        user_id: 'u_xss',
+        name: '<img src=x onerror="window.__xssRt=1">',
+        task: '<b>加粗任务</b><script>window.__xssRt=2<\\/script>',
+        joined_at: Date.now()
+      });
+      const cards = [...document.querySelectorAll('#bsMemberGrid .bs-member')];
+      const c = cards.filter(x => x.dataset.uid === 'u_xss')[0];
+      return {
+        n: cards.length,
+        hasCard: !!c,
+        nickChildren: c ? c.querySelector('.bs-member-nick').children.length : -1,
+        nickText: c ? c.querySelector('.bs-member-nick').textContent : '',
+        taskChildren: c ? c.querySelector('.bs-member-task').children.length : -1,
+        taskText: c ? c.querySelector('.bs-member-task').textContent : '',
+        avChildren: c ? c.querySelector('.bs-avatar-lg').children.length : -1,
+        xss: window.__xssRt === undefined ? 'none' : String(window.__xssRt),
+        imgCount: document.querySelectorAll('#bsMemberGrid img').length,
+        online: document.getElementById('bsInroomOnline').textContent.trim()
+      };
+    })()`);
+    check('Presence 昵称/任务按纯文本渲染，不解析 HTML（无 XSS）',
+      xssJoin.hasCard === true && xssJoin.n === 3 && xssJoin.nickChildren === 0 &&
+      xssJoin.nickText.indexOf('<img src=x') >= 0 && xssJoin.taskChildren === 1 &&
+      xssJoin.taskText.indexOf('<b>加粗任务</b>') >= 0 && xssJoin.avChildren === 0 &&
+      xssJoin.xss === 'none' && xssJoin.imgCount === 0 && xssJoin.online === '3', xssJoin);
+
+    const xssLeave = await evaluate(`(() => {
+      window.__fakeRealtime.removeMember('study-room:math', 'u_xss');
+      const cards = [...document.querySelectorAll('#bsMemberGrid .bs-member')];
+      return {
+        n: cards.length,
+        online: document.getElementById('bsInroomOnline').textContent.trim(),
+        statOnline: document.getElementById('bsStatOnline').textContent.trim()
+      };
+    })()`);
+    check('成员离开后同步移除卡片并更新在线人数（3 → 2）',
+      xssLeave.n === 2 && xssLeave.online === '2' && xssLeave.statOnline === '2', xssLeave);
+
+    await evaluate(`(() => {
+      const input = document.getElementById('bsRoomTaskInput');
+      input.value = '  复习级数收敛半径  ';
+      document.getElementById('bsRoomTaskSave').click();
+      return true;
+    })()`);
+    await sleep(160);
+    const taskRes = await evaluate(`(() => {
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      const meCard = [...document.querySelectorAll('#bsMemberGrid .bs-member')].filter(c => c.classList.contains('is-me'))[0];
+      const entry = window.__fakeRealtime.server['study-room:math'][ch.presenceKey];
+      return {
+        tracks: ch.tracks,
+        lastTask: ch.lastTrack ? ch.lastTrack.task : '',
+        lastJoinedAt: ch.lastTrack ? ch.lastTrack.joined_at : 0,
+        inputValue: document.getElementById('bsRoomTaskInput').value,
+        myTaskText: meCard ? meCard.querySelector('.bs-member-task').textContent.trim() : '',
+        msg: document.getElementById('bsRoomTaskMsg').textContent.trim(),
+        serverTask: entry && entry[0] ? entry[0].task : ''
+      };
+    })()`);
+    check('更新任务后重新 track，joined_at 保持不变（计时不重置）',
+      taskRes.tracks === 2 && taskRes.lastTask === '复习级数收敛半径' && taskRes.lastJoinedAt === firstJoinedAt,
+      { ...taskRes, firstJoinedAt });
+    check('任务更新即时反映到本人卡片、状态提示与服务端 Presence',
+      taskRes.inputValue === '复习级数收敛半径' && taskRes.myTaskText.indexOf('复习级数收敛半径') >= 0 &&
+      taskRes.msg.indexOf('已更新') >= 0 && taskRes.serverTask === '复习级数收敛半径', taskRes);
+
+    const exitRes = await evaluate(`(() => {
+      document.getElementById('bsRoomExit').click();
+      const snap = window.__fakeRealtime.snapshot();
+      return {
+        lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+        viewHidden: document.getElementById('bsRoomView').hidden,
+        statOnline: document.getElementById('bsStatOnline').textContent.trim(),
+        statFocus: document.getElementById('bsStatFocus').textContent.trim(),
+        statDone: document.getElementById('bsStatDone').textContent.trim(),
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
+        snap,
+        myKeyGone: !((window.__fakeRealtime.server['study-room:math'] || {})[snap[snap.length - 1].presenceKey]),
+        remainingKeys: Object.keys(window.__fakeRealtime.server['study-room:math'] || {})
+      };
+    })()`);
+    const mathCh = exitRes.snap[exitRes.snap.length - 1] || {};
+    check('退出专注：先 untrack 再 removeChannel，并从 Presence 中移除自己',
+      mathCh.topic === 'study-room:math' && mathCh.untracks >= 1 && mathCh.removed === true &&
+      exitRes.myKeyGone === true && exitRes.remainingKeys.length === 1 && exitRes.remainingKeys[0] === 'u_lin',
+      { mathCh, myKeyGone: exitRes.myKeyGone, remainingKeys: exitRes.remainingKeys });
+    check('退出后回到房间列表且统计复位',
+      exitRes.lobbyHidden === false && exitRes.viewHidden === true &&
+      exitRes.statOnline === '—' && exitRes.statFocus === '未开始' && exitRes.statDone === '—', exitRes);
+    check('退出后状态条回到「实时服务就绪」且无重试按钮',
+      exitRes.bannerState === 'ok' && exitRes.bannerText.indexOf('实时服务就绪') >= 0, exitRes.bannerText);
+
+    // 冻结一次网络检查（此时只做过配置读取）
+    const fetchUrls = await evaluate(`window.__fetchUrls.slice()`);
+    check('云自习室全流程只发起 1 次 /api/realtime/config，无任何写库请求',
+      fetchUrls.length === 1 && fetchUrls[0].indexOf('/api/realtime/config') >= 0, fetchUrls);
+
+    // ============================================================
+    // [E] 切 Tab 保持在线；离开视图（组件卸载）时清理频道
+    // ============================================================
+    console.log('\n[E] 组件卸载与频道清理');
+    await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="english"] [data-bs-act="enter"]').click()`);
+    await sleep(240);
+    const engIn = await evaluate(`(() => {
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      return {
+        topic: ch.topic, tracked: ch.tracked, removed: ch.removed,
+        joinedAt: ch.lastTrack ? ch.lastTrack.joined_at : 0,
+        task: ch.lastTrack ? ch.lastTrack.task : '',
+        online: document.getElementById('bsInroomOnline').textContent.trim(),
+        bannerOk: document.getElementById('bsRtBanner').dataset.state === 'ok'
+      };
+    })()`);
+    check('进入另一个房间时新建 study-room:english 频道并 track（新 joined_at）',
+      engIn.topic === 'study-room:english' && engIn.tracked === true && engIn.removed === false &&
+      engIn.joinedAt > firstJoinedAt && engIn.task === '背 50 个六级核心词' &&
+      engIn.online === '1' && engIn.bannerOk === true, { ...engIn, firstJoinedAt });
+
+    const tabSwitch = await evaluate(`(() => {
+      document.querySelector('[data-bs-tab="gallery"]').click();
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      const galleryShown = !document.querySelector('[data-bs-panel="gallery"]').hidden;
+      document.querySelector('[data-bs-tab="room"]').click();
+      const roomBackShown = !document.getElementById('bsRoomView').hidden;
+      return { galleryShown, roomBackShown, tracked: ch.tracked, removed: ch.removed };
+    })()`);
+    check('专注中切到其他 Tab 再切回，频道保持在线且仍在房间内页',
+      tabSwitch.galleryShown === true && tabSwitch.roomBackShown === true &&
+      tabSwitch.tracked === true && tabSwitch.removed === false, tabSwitch);
+
+    const unmount = await evaluate(`(() => {
+      const before = window.__fakeRealtime.channels.length;
+      document.querySelector('.nav-item[data-nav="tasks"]').click();
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      return {
+        before,
+        buddyHidden: document.getElementById('viewBuddy').hidden,
+        tasksHidden: document.getElementById('viewTasks').hidden,
+        topic: ch.topic, untracks: ch.untracks, removed: ch.removed, tracked: ch.tracked,
+        liveEnglish: Object.keys(window.__fakeRealtime.server['study-room:english'] || {}).length
+      };
+    })()`);
+    check('离开伴学空间（组件卸载）：untrack + removeChannel，Presence 清空',
+      unmount.buddyHidden === true && unmount.tasksHidden === false &&
+      unmount.topic === 'study-room:english' && unmount.untracks >= 1 && unmount.removed === true &&
+      unmount.tracked === false && unmount.liveEnglish === 0, unmount);
+
+    await sleep(200);
+    const reopen = await evaluate(`(() => {
+      const before = window.__fakeRealtime.channels.length;
+      document.querySelector('.nav-item[data-nav="buddy"]').click();
+      return {
+        before,
+        lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+        viewHidden: document.getElementById('bsRoomView').hidden,
         statFocus: document.getElementById('bsStatFocus').textContent.trim()
       };
     })()`);
-    check('切换到另一个房间时原房间自动退出并复位',
-      switched.mathBtn === '进入专注' && switched.mathFocus === false && switched.mathTimer === beforeEnter.timer0 && switched.mathOnline === beforeEnter.online0, switched);
-    check('新房间进入专注并更新统计', switched.engBtn === '退出专注' && switched.engFocus === true && switched.statFocus === '四六级晨读室', switched);
+    await sleep(250);
+    const reopenAfter = await evaluate(`(() => ({
+      after: window.__fakeRealtime.channels.length,
+      lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+      viewHidden: document.getElementById('bsRoomView').hidden,
+      statFocus: document.getElementById('bsStatFocus').textContent.trim(),
+      bannerState: document.getElementById('bsRtBanner').dataset.state
+    }))()`);
+    check('重新进入伴学空间回到房间列表，不残留房间频道与计时',
+      reopenAfter.lobbyHidden === false && reopenAfter.viewHidden === true &&
+      reopenAfter.statFocus === '未开始' && reopenAfter.after === reopen.before &&
+      reopenAfter.bannerState === 'ok', { reopen, reopenAfter });
 
-    const exited = await evaluate(`(() => {
-      const eng = document.querySelector('#bsRoomGrid .bs-room[data-room="english"]');
-      eng.querySelector('[data-bs-act="toggle"]').click();
+    // ============================================================
+    // [F] 降级兜底：未配置公共密钥 / 未登录 / 连接失败后重试
+    // ============================================================
+    console.log('\n[F] 降级兜底与重试');
+    await leaveBuddyToTasks();
+    await nav(APP + '/', 2400);
+    await evaluate(`(${installConfigFallback.toString()})('no_key')`);
+    await evaluate(`document.querySelector('.nav-item[data-nav="buddy"]').click()`);
+    await sleep(450);
+    const noKeyLobby = await evaluate(`(() => ({
+      bannerState: document.getElementById('bsRtBanner').dataset.state,
+      bannerText: document.getElementById('bsRtText').textContent.trim(),
+      retryHidden: document.getElementById('bsRtRetry').hidden,
+      statOnline: document.getElementById('bsStatOnline').textContent.trim(),
+      fakeUndefined: typeof window.__fakeRealtime === 'undefined',
+      cfgFetch: window.__cfgFetchCount
+    }))()`);
+    check('未配置 SUPABASE_ANON_KEY：状态条提示原因并声明本地单人降级，无报错',
+      noKeyLobby.bannerState === 'warn' &&
+      noKeyLobby.bannerText.indexOf('SUPABASE_ANON_KEY') >= 0 &&
+      noKeyLobby.bannerText.indexOf('本地单人计时') >= 0 && noKeyLobby.fakeUndefined === true &&
+      noKeyLobby.cfgFetch === 1, noKeyLobby);
+
+    await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click()`);
+    await sleep(180);
+    const noKeyRoom = await evaluate(`(() => {
+      const c = document.querySelector('#bsMemberGrid .bs-member');
       return {
-        btn: eng.querySelector('[data-bs-act="toggle"]').textContent.trim(),
-        focus: eng.classList.contains('is-focus'),
-        timer: eng.querySelector('.bs-timer').textContent.trim(),
-        statFocus: document.getElementById('bsStatFocus').textContent.trim()
+        lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+        viewHidden: document.getElementById('bsRoomView').hidden,
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
+        retryHidden: document.getElementById('bsRtRetry').hidden,
+        members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
+        name: c ? c.querySelector('.bs-member-nick').textContent.trim() : '',
+        avatar: c ? c.querySelector('.bs-avatar-lg').textContent.trim() : '',
+        task: c ? c.querySelector('.bs-member-task').textContent.trim() : '',
+        elapsed: c ? c.querySelector('.bs-elapsed').textContent.trim() : '',
+        online: document.getElementById('bsInroomOnline').textContent.trim(),
+        statOnline: document.getElementById('bsStatOnline').textContent.trim(),
+        cfgFetch: window.__cfgFetchCount
       };
     })()`);
+    check('公共密钥缺失时进入房间：降级为本地单人计时并提示',
+      noKeyRoom.lobbyHidden === true && noKeyRoom.viewHidden === false &&
+      noKeyRoom.bannerState === 'warn' && noKeyRoom.bannerText.indexOf('已降级为本地单人计时') >= 0 &&
+      noKeyRoom.retryHidden === true && noKeyRoom.members === 1 && noKeyRoom.name === '顾帅涛' &&
+      noKeyRoom.avatar === '顾' && noKeyRoom.task.indexOf('订正高数第三章错题') >= 0 &&
+      /^已专注 00:00:0\d$/.test(noKeyRoom.elapsed) && noKeyRoom.online === '1' &&
+      noKeyRoom.statOnline === '1' && noKeyRoom.cfgFetch === 1, noKeyRoom);
+
+    const noKeyE1 = hmsSeconds(noKeyRoom.elapsed);
+    await sleep(1250);
+    const noKeyE2 = await evaluate(`(() => ({
+      elapsed: document.querySelector('#bsMemberGrid .bs-member .bs-elapsed').textContent.trim(),
+      online: document.getElementById('bsInroomOnline').textContent.trim(),
+      bannerState: document.getElementById('bsRtBanner').dataset.state
+    }))()`);
+    check('本地单人模式下计时照常每秒递增，在线人数恒为 1',
+      hmsSeconds(noKeyE2.elapsed) >= noKeyE1 + 1 && noKeyE2.online === '1' && noKeyE2.bannerState === 'warn',
+      { noKeyRoomElapsed: noKeyRoom.elapsed, noKeyE2 });
+
+    await evaluate(`document.getElementById('bsRoomBack').click()`);
+    await sleep(120);
+    const noKeyExit = await evaluate(`(() => ({
+      lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+      viewHidden: document.getElementById('bsRoomView').hidden,
+      statFocus: document.getElementById('bsStatFocus').textContent.trim(),
+      bannerState: document.getElementById('bsRtBanner').dataset.state
+    }))()`);
+    check('本地模式退出房间（返回房间列表）正常复位', noKeyExit.lobbyHidden === false && noKeyExit.viewHidden === true &&
+      noKeyExit.statFocus === '未开始' && noKeyExit.bannerState === 'warn', noKeyExit);
+
+    // ---- 未登录 ----
+    await leaveBuddyToTasks();
+    await nav(APP + '/', 2400);
+    await evaluate(`(${installConfigFallback.toString()})('not_logged')`);
+    await evaluate(`document.querySelector('.nav-item[data-nav="buddy"]').click()`);
+    await sleep(450);
+    await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click()`);
+    await sleep(180);
+    const notLogged = await evaluate(`(() => {
+      const c = document.querySelector('#bsMemberGrid .bs-member');
+      return {
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
+        members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
+        name: c ? c.querySelector('.bs-member-nick').textContent.trim() : '',
+        avatar: c ? c.querySelector('.bs-avatar-lg').textContent.trim() : '',
+        online: document.getElementById('bsInroomOnline').textContent.trim(),
+        elapsed: c ? c.querySelector('.bs-elapsed').textContent.trim() : ''
+      };
+    })()`);
+    check('未登录时提示「未登录」并降级为「我」的本地单人计时',
+      notLogged.bannerState === 'warn' && notLogged.bannerText.indexOf('未登录') >= 0 &&
+      notLogged.bannerText.indexOf('已降级为本地单人计时') >= 0 && notLogged.members === 1 &&
+      notLogged.name === '我' && notLogged.avatar === '我' && notLogged.online === '1' &&
+      /^已专注 00:00:0\d$/.test(notLogged.elapsed), notLogged);
+
+    // ---- 连接失败 → 重试成功 → track 失败 → 重试成功 ----
+    await leaveBuddyToTasks();
+    await nav(APP + '/', 2400);
+    await evaluate(`(${installFakeRealtime.toString()})()`);
+    await evaluate(`document.querySelector('.nav-item[data-nav="buddy"]').click()`);
+    await sleep(450);
+    await evaluate(`window.__fakeRealtime.setFail('channelError')`);
+    await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click()`);
+    await sleep(220);
+    const connFail = await evaluate(`(() => {
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      return {
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
+        retryHidden: document.getElementById('bsRtRetry').hidden,
+        members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
+        online: document.getElementById('bsInroomOnline').textContent.trim(),
+        elapsed: document.querySelector('#bsMemberGrid .bs-member .bs-elapsed').textContent.trim(),
+        topic: ch.topic, removed: ch.removed
+      };
+    })()`);
+    check('频道订阅失败（CHANNEL_ERROR）时提示并降级为本地单人计时',
+      connFail.bannerState === 'warn' && connFail.bannerText.indexOf('实时连接失败') >= 0 &&
+      connFail.bannerText.indexOf('已降级为本地单人计时') >= 0 && connFail.retryHidden === false &&
+      connFail.members === 1 && connFail.online === '1' && connFail.topic === 'study-room:math' &&
+      connFail.removed === true, connFail);
+
+    const failElapsed1 = hmsSeconds(connFail.elapsed);
     await sleep(1200);
-    const exitedTimer = await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="english"] .bs-timer').textContent.trim()`);
-    check('再次点击退出专注，倒计时复位且统计回到未开始',
-      exited.btn === '进入专注' && exited.focus === false && exited.timer === '45:00' && exited.statFocus === '未开始', exited);
-    check('退出后计时停止（1 秒后仍为 45:00）', exitedTimer === '45:00', exitedTimer);
+    const failElapsed2 = await evaluate(`document.getElementById('bsRtRetry').click(), document.querySelector('#bsMemberGrid .bs-member .bs-elapsed').textContent.trim()`);
+    await sleep(300);
+    const retried = await evaluate(`(() => {
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      const c = document.querySelector('#bsMemberGrid .bs-member');
+      return {
+        channels: snap.length,
+        topic: ch.topic, status: ch.status, tracked: ch.tracked, removed: ch.removed,
+        lastTrack: ch.lastTrack,
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
+        retryHidden: document.getElementById('bsRtRetry').hidden,
+        members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
+        online: document.getElementById('bsInroomOnline').textContent.trim(),
+        elapsed: c ? c.querySelector('.bs-elapsed').textContent.trim() : ''
+      };
+    })()`);
+    check('本地降级期间计时持续走秒', hmsSeconds(failElapsed2) >= failElapsed1 + 1, { failElapsed1, failElapsed2 });
+    check('点击重试后重新订阅并 track，计时不清零、回到实时在线',
+      retried.channels === 2 && retried.topic === 'study-room:math' && retried.status === 'SUBSCRIBED' &&
+      retried.tracked === true && retried.removed === false &&
+      retried.bannerState === 'ok' && retried.bannerText.indexOf('在线 1 人') >= 0 &&
+      retried.retryHidden === true && retried.members === 1 && retried.online === '1' &&
+      hmsSeconds(retried.elapsed) >= hmsSeconds(failElapsed2), retried);
 
-    // ---------- 学习晒图 ----------
-    console.log('\n[C] 学习晒图：本地点赞 +1 与本地评论');
+    // 退出本次频道（untrack + removeChannel），再测 track 失败
+    const exitAfterRetry = await evaluate(`(() => {
+      document.getElementById('bsRoomExit').click();
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      return { untracks: ch.untracks, removed: ch.removed, live: Object.keys(window.__fakeRealtime.server['study-room:math'] || {}).length };
+    })()`);
+    check('重试成功后退出仍执行 untrack + removeChannel',
+      exitAfterRetry.untracks >= 1 && exitAfterRetry.removed === true && exitAfterRetry.live === 0, exitAfterRetry);
+
+    await evaluate(`window.__fakeRealtime.setFail('trackError')`);
+    await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click()`);
+    await sleep(240);
+    const trackFail = await evaluate(`(() => {
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      return {
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
+        retryHidden: document.getElementById('bsRtRetry').hidden,
+        members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
+        online: document.getElementById('bsInroomOnline').textContent.trim(),
+        untracks: ch.untracks, removed: ch.removed, tracked: ch.tracked
+      };
+    })()`);
+    check('track 返回失败（trackError）时同样降级并清理频道',
+      trackFail.bannerState === 'warn' && trackFail.bannerText.indexOf('已降级为本地单人计时') >= 0 &&
+      trackFail.retryHidden === false && trackFail.members === 1 && trackFail.online === '1' &&
+      trackFail.untracks >= 1 && trackFail.removed === true && trackFail.tracked === false, trackFail);
+
+    await evaluate(`document.getElementById('bsRtRetry').click()`);
+    await sleep(300);
+    const trackRetry = await evaluate(`(() => {
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      return {
+        status: ch.status, tracked: ch.tracked, removed: ch.removed,
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        online: document.getElementById('bsInroomOnline').textContent.trim()
+      };
+    })()`);
+    check('track 失败后点击重试可恢复实时在线',
+      trackRetry.status === 'SUBSCRIBED' && trackRetry.tracked === true && trackRetry.removed === false &&
+      trackRetry.bannerState === 'ok' && trackRetry.online === '1', trackRetry);
+
+    // 退出房间并留在伴学空间，准备晒图/树洞/响应式检查
+    await evaluate(`document.getElementById('bsRoomBack').click()`);
+    await sleep(150);
+
+    // ============================================================
+    // [G] 学习晒图 & 树洞对讲机（本地演示，逻辑保持不变）
+    // ============================================================
+    console.log('\n[G] 学习晒图：本地点赞 +1 与本地评论');
     await evaluate(`document.querySelector('[data-bs-tab="gallery"]').click()`);
     await sleep(350);
     const gallery = await evaluate(`(() => {
@@ -387,8 +1055,7 @@ async function main() {
     check('评论按纯文本渲染，不解析 HTML（无 XSS）',
       commentXss.count === 2 && commentXss.children === 1 && commentXss.text.indexOf('<img src=x') >= 0 && commentXss.xss === 'none', commentXss);
 
-    // ---------- 树洞对讲机 ----------
-    console.log('\n[D] 树洞对讲机：标签筛选与本地投递');
+    console.log('\n[H] 树洞对讲机：标签筛选与本地投递');
     await evaluate(`document.querySelector('[data-bs-tab="radio"]').click()`);
     await sleep(350);
     const radio = await evaluate(`(() => {
@@ -441,7 +1108,6 @@ async function main() {
       document.getElementById('bsVentText').dispatchEvent(new Event('input', { bubbles: true }));
       document.getElementById('bsVentTag').value = '打气';
       document.getElementById('bsVentNick').value = '帅涛';
-      document.getElementById('bsVentCount').textContent;
       const countBefore = document.getElementById('bsVentCount').textContent.trim();
       document.getElementById('bsVentForm').querySelector('button[type="submit"]').click();
       await new Promise(r => setTimeout(r, 150));
@@ -500,103 +1166,175 @@ async function main() {
     check('新投递的「日常」吐槽可被标签筛出（日常 1 → 2）',
       filterDaily.n === 2 && filterDaily.tags.every(t => t === '日常'), filterDaily);
 
-    // 空筛选状态（本地构造：把筛选切到无数据的标签场景不存在，跳过；此处恢复全部）
-    await evaluate(`[...document.querySelectorAll('.bs-chip')].find(c => c.dataset.tag === '全部').click()`);
+    // ============================================================
+    // [I] 样式约束与多宽度响应式（含房间内页）
+    // ============================================================
+    console.log('\n[I] 按钮不换行、数字等宽与多宽度无横向溢出');
+    await evaluate(`document.querySelector('[data-bs-tab="room"]').click()`);
+    await sleep(150);
+    await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click()`);
+    await sleep(240);
+    // 加一位长昵称/长任务同桌压测布局
+    await evaluate(`window.__fakeRealtime.addMember('study-room:math', 'u_long', {
+      user_id: 'u_long', name: '一个名字特别特别长的同桌同学', task: '正在完成一个特别长的课程设计任务说明文字用来测试换行与省略', joined_at: Date.now() - 65000
+    })`);
 
-    // ---------- 无写库 / 无网络请求 ----------
-    console.log('\n[E] 演示交互全程零网络请求');
-    const fetchUrls = await evaluate(`window.__fetchUrls.slice()`);
-    check('打开与操作伴学空间期间未发起任何 fetch 请求', fetchUrls.length === 0, fetchUrls.slice(0, 5));
-
-    // ---------- 样式约束与响应式 ----------
-    console.log('\n[F] 按钮不换行、数字等宽与多宽度无横向溢出');
     const style = await evaluate(`(() => {
       const cs = (el) => el ? getComputedStyle(el) : null;
       const tab = document.querySelector('.bs-tab');
-      const btn = document.querySelector('.bs-room .bs-btn');
+      const roomBtn = document.querySelector('.bs-room [data-bs-act="enter"]');
       const badge = document.querySelector('.bs-data-badge');
+      const exitBtn = document.getElementById('bsRoomExit');
+      const backBtn = document.getElementById('bsRoomBack');
+      const saveBtn = document.getElementById('bsRoomTaskSave');
       const timer = document.querySelector('.bs-timer');
-      const online = document.querySelector('.bs-online b');
-      const like = document.querySelector('.bs-like-btn');
-      const ventTime = document.querySelector('.bs-vent-time');
-      const stat = document.querySelector('.bs-stat-value');
+      const elapsed = document.querySelector('#bsMemberGrid .bs-elapsed');
+      const stats = [...document.querySelectorAll('.bs-stat-value')];
+      const banner = document.getElementById('bsRtBanner');
       const tabTops = [...document.querySelectorAll('.bs-tab')].map(t => Math.round(t.getBoundingClientRect().top));
       const tabHeights = [...document.querySelectorAll('.bs-tab')].map(t => Math.round(t.getBoundingClientRect().height));
       return {
         tabWs: cs(tab).whiteSpace, tabShrink: cs(tab).flexShrink,
-        btnWs: cs(btn).whiteSpace, btnShrink: cs(btn).flexShrink,
+        roomBtnWs: cs(roomBtn).whiteSpace, roomBtnShrink: cs(roomBtn).flexShrink,
         badgeWs: cs(badge).whiteSpace, badgeShrink: cs(badge).flexShrink,
-        timerNum: cs(timer).fontVariantNumeric, onlineNum: cs(online).fontVariantNumeric,
-        likeNum: cs(like).fontVariantNumeric, ventTimeNum: cs(ventTime).fontVariantNumeric, statNum: cs(stat).fontVariantNumeric,
-        tabTops, tabHeights
+        exitWs: cs(exitBtn).whiteSpace, exitShrink: cs(exitBtn).flexShrink,
+        backWs: cs(backBtn).whiteSpace, backShrink: cs(backBtn).flexShrink,
+        saveWs: cs(saveBtn).whiteSpace, saveShrink: cs(saveBtn).flexShrink,
+        timerNum: cs(timer).fontVariantNumeric,
+        elapsedNum: cs(elapsed).fontVariantNumeric,
+        statsNum: stats.map(el => cs(el).fontVariantNumeric),
+        bannerInside: banner.getBoundingClientRect().right <= document.documentElement.clientWidth + 1,
+        tabTops, tabHeights,
+        members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
+        online: document.getElementById('bsInroomOnline').textContent.trim()
       };
     })()`);
-    check('顶部 Tab 与按钮均为 white-space: nowrap + flex-shrink: 0',
-      style.tabWs === 'nowrap' && style.tabShrink === '0' && style.btnWs === 'nowrap' && style.btnShrink === '0' && style.badgeWs === 'nowrap' && style.badgeShrink === '0', style);
+    check('顶部 Tab / 大厅按钮 / 角标 / 房间内页按钮均为 white-space: nowrap + flex-shrink: 0',
+      [style.tabWs, style.roomBtnWs, style.badgeWs, style.exitWs, style.backWs, style.saveWs].every(v => v === 'nowrap') &&
+      [style.tabShrink, style.roomBtnShrink, style.badgeShrink, style.exitShrink, style.backShrink, style.saveShrink].every(v => String(v) === '0'), style);
     check('顶部三个 Tab 保持同一行', new Set(style.tabTops).size === 1 && Math.max(...style.tabHeights) <= 40, style);
-    check('倒计时/人数/点赞/时间/统计数字使用 tabular-nums',
-      [style.timerNum, style.onlineNum, style.likeNum, style.ventTimeNum, style.statNum].every(v => String(v).indexOf('tabular-nums') >= 0), style);
+    check('目标时长 / 已专注 / 统计数字均使用 tabular-nums',
+      String(style.timerNum).indexOf('tabular-nums') >= 0 && String(style.elapsedNum).indexOf('tabular-nums') >= 0 &&
+      style.statsNum.every(v => String(v).indexOf('tabular-nums') >= 0), style);
+    check('房间内页已渲染 2 位成员（含长昵称压测）且在线人数为 2',
+      style.members === 2 && style.online === '2', { members: style.members, online: style.online });
+    await shot('06-inroom-1366.png');
 
     for (const w of WIDTHS) {
       await viewport(w);
-      for (const tabKey of ['room', 'gallery', 'radio']) {
-        await evaluate(`document.querySelector('[data-bs-tab="${tabKey}"]').click()`);
+
+      // 若当前在大厅则先进入房间
+      const needEnter = await evaluate(`document.getElementById('bsRoomView').hidden`);
+      if (needEnter) {
+        await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click()`);
         await sleep(260);
+      }
+      const inroomM = await evaluate(`(() => {
+        const doc = document.documentElement;
+        const vw = doc.clientWidth;
+        const inside = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.left >= -1 && r.right <= vw + 1; };
+        const members = [...document.querySelectorAll('#bsMemberGrid .bs-member')];
+        const cardsOk = members.every(c => {
+          const cr = c.getBoundingClientRect();
+          const er = c.querySelector('.bs-elapsed').getBoundingClientRect();
+          const gr = c.querySelector('.bs-member-goal').getBoundingClientRect();
+          return cr.width > 0 && cr.left >= -1 && cr.right <= vw + 1 && er.right <= cr.right + 1 && er.left >= cr.left - 1 && gr.right <= cr.right + 1;
+        });
+        const headerOk = inside(document.getElementById('bsRoomBack')) && inside(document.getElementById('bsRoomExit')) && inside(document.getElementById('bsInroomOnline'));
+        const editOk = inside(document.getElementById('bsRoomTaskInput')) && inside(document.getElementById('bsRoomTaskSave'));
+        const banner = document.getElementById('bsRtBanner');
+        const bannerOk = inside(banner);
+        const noWrap = ['bsRoomBack', 'bsRoomExit', 'bsRoomTaskSave', 'bsRtRetry'].every(id => {
+          const st = getComputedStyle(document.getElementById(id));
+          return st.whiteSpace === 'nowrap' && st.flexShrink === '0';
+        });
+        const elapsedNum = getComputedStyle(document.querySelector('#bsMemberGrid .bs-elapsed')).fontVariantNumeric;
+        return {
+          vw, overflow: doc.scrollWidth - vw, cardsOk, headerOk, editOk, bannerOk, noWrap,
+          elapsedNum: String(elapsedNum), members: members.length,
+          viewHidden: document.getElementById('bsRoomView').hidden
+        };
+      })()`);
+      const rlabel = '宽 ' + w + 'px · 房间内页';
+      check(`${rlabel}: 页面无横向溢出`, inroomM.overflow <= 0 && inroomM.viewHidden === false, inroomM);
+      check(`${rlabel}: 顶部按钮/任务输入/成员卡片与已专注时长均在视口内`, inroomM.cardsOk && inroomM.headerOk && inroomM.editOk && inroomM.bannerOk &&
+        inroomM.noWrap && inroomM.elapsedNum.indexOf('tabular-nums') >= 0 && inroomM.members === 2, inroomM);
+      if ([1366, 390].includes(w)) await shot(`07-inroom-${w}.png`);
+
+      // 返回大厅测大厅布局
+      await evaluate(`document.getElementById('bsRoomBack').click()`);
+      await sleep(150);
+      const lobbyM = await evaluate(`(() => {
+        const doc = document.documentElement;
+        const vw = doc.clientWidth;
+        const cards = [...document.querySelectorAll('#bsRoomGrid .bs-room')];
+        const ok = cards.every(c => {
+          const cr = c.getBoundingClientRect();
+          const br = c.querySelector('.bs-btn').getBoundingClientRect();
+          return cr.width > 0 && cr.left >= -1 && cr.right <= vw + 1 && br.right <= cr.right + 1 && br.left >= cr.left - 1;
+        });
+        const tabRects = [...document.querySelectorAll('.bs-tab')].map(t => t.getBoundingClientRect());
+        const badge = document.querySelector('.bs-data-badge').getBoundingClientRect();
+        return {
+          vw, overflow: doc.scrollWidth - vw,
+          tabsSingleRow: new Set(tabRects.map(r => Math.round(r.top))).size === 1,
+          badgeInside: badge.right <= vw + 1 && badge.left >= -1,
+          cardsOk: ok,
+          tabWhite: [...document.querySelectorAll('.bs-tab')].every(t => getComputedStyle(t).whiteSpace === 'nowrap'),
+          tabShrink: [...document.querySelectorAll('.bs-tab')].every(t => getComputedStyle(t).flexShrink === '0'),
+          lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+          viewHidden: document.getElementById('bsRoomView').hidden
+        };
+      })()`);
+      const llabel = '宽 ' + w + 'px · 房间大厅';
+      check(`${llabel}: 页面无横向溢出`, lobbyM.overflow <= 0 && lobbyM.lobbyHidden === false && lobbyM.viewHidden === true, lobbyM);
+      check(`${llabel}: Tab 单行不换行、角标与房间卡片在视口内`,
+        lobbyM.tabsSingleRow === true && lobbyM.tabWhite === true && lobbyM.tabShrink === true && lobbyM.badgeInside === true && lobbyM.cardsOk === true, lobbyM);
+      if ([1366, 390].includes(w)) await shot(`06-lobby-${w}.png`);
+
+      // 晒图与树洞
+      for (const tabKey of ['gallery', 'radio']) {
+        await evaluate(`document.querySelector('[data-bs-tab="${tabKey}"]').click()`);
+        await sleep(240);
         const m = await evaluate(`(() => {
           const doc = document.documentElement;
           const vw = doc.clientWidth;
-          const tabs = document.querySelector('.bs-tabs');
-          const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.left >= -1 && r.right <= vw + 1; };
-          const tabRects = [...document.querySelectorAll('.bs-tab')].map(t => t.getBoundingClientRect());
-          const tabsSingleRow = new Set(tabRects.map(r => Math.round(r.top))).size === 1;
-          const badge = document.querySelector('.bs-data-badge').getBoundingClientRect();
           const activeTab = document.querySelector('.bs-tab.is-active').dataset.bsTab;
           const out = {
             vw, activeTab,
             overflow: doc.scrollWidth - vw,
-            tabsSingleRow,
-            badgeInside: badge.right <= vw + 1 && badge.left >= -1,
-            tabWhite: [...document.querySelectorAll('.bs-tab')].every(t => getComputedStyle(t).whiteSpace === 'nowrap'),
-            tabShrink: [...document.querySelectorAll('.bs-tab')].every(t => getComputedStyle(t).flexShrink === '0'),
-            itemsInside: true
+            cardsOk: true
           };
-          if (activeTab === 'room') {
-            out.itemsInside = [...document.querySelectorAll('#bsRoomGrid .bs-room')].every(c => {
-              const cb = c.getBoundingClientRect();
-              const bb = c.querySelector('.bs-btn').getBoundingClientRect();
-              return cb.width > 0 && cb.innerWidth !== 0 && bb.right <= cb.right + 1 && bb.left >= cb.left - 1 && visible(c);
-            });
-          } else if (activeTab === 'gallery') {
-            out.itemsInside = [...document.querySelectorAll('#bsPostGrid .bs-post')].every(c => {
-              const cb = c.getBoundingClientRect();
+          if (activeTab === 'gallery') {
+            out.cardsOk = [...document.querySelectorAll('#bsPostGrid .bs-post')].every(c => {
+              const cr = c.getBoundingClientRect();
               const fb = c.querySelector('.bs-comment-form').getBoundingClientRect();
               const btn = c.querySelector('.bs-comment-form .bs-btn').getBoundingClientRect();
-              return cb.width > 0 && fb.right <= cb.right + 1 && btn.right <= cb.right + 1 && visible(c);
+              return cr.width > 0 && cr.left >= -1 && cr.right <= vw + 1 && fb.right <= cr.right + 1 && btn.right <= cr.right + 1;
             });
           } else {
             const comp = document.querySelector('.bs-composer').getBoundingClientRect();
             const chipEls = [...document.querySelectorAll('.bs-chip')];
-            out.itemsInside = comp.width > 0 && comp.right <= vw + 1 && comp.left >= -1 &&
+            out.cardsOk = comp.width > 0 && comp.right <= vw + 1 && comp.left >= -1 &&
               chipEls.every(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.right <= vw + 1 && getComputedStyle(el).whiteSpace === 'nowrap'; });
           }
           return out;
         })()`);
-        const label = `宽 ${w}px · ${tabKey}`;
-        check(`${label}: 页面无横向溢出`, m.overflow <= 0, m);
-        check(`${label}: Tab 单行不换行、角标与内容卡片在视口内`,
-          m.tabsSingleRow === true && m.tabWhite === true && m.tabShrink === true && m.badgeInside === true && m.itemsInside === true, m);
-        if ([1366, 390].includes(w)) {
-          const idx = tabKey === 'room' ? '06' : (tabKey === 'gallery' ? '07' : '08');
-          await shot(`${idx}-${tabKey}-${w}.png`);
-        }
+        const tlabel = `宽 ${w}px · ${tabKey}`;
+        check(`${tlabel}: 页面无横向溢出、卡片在视口内`, m.overflow <= 0 && m.cardsOk === true, m);
+        if ([1366, 390].includes(w)) await shot(`08-${tabKey}-${w}.png`);
       }
+      // 回到云自习室大厅，供下一个宽度继续
+      await evaluate(`document.querySelector('[data-bs-tab="room"]').click()`);
+      await sleep(120);
     }
-    await evaluate(`document.querySelector('[data-bs-tab="radio"]').click()`);
     await viewport(1366);
     await sleep(250);
 
-    // ---------- 刷新还原 & 原有视图可用 ----------
-    console.log('\n[G] 刷新还原与既有视图回归');
+    // ============================================================
+    // [J] 刷新还原与既有视图回归
+    // ============================================================
+    console.log('\n[J] 刷新还原与既有视图回归');
     await evaluate(`document.querySelector('[data-bs-tab="radio"]').click()`);
     await nav(APP + '/', 2600);
     const afterReload = await evaluate(`(() => {
@@ -606,6 +1344,12 @@ async function main() {
         pageTitle: document.getElementById('pageTitle').textContent.trim(),
         navActive: [...document.querySelectorAll('.nav-item.active')].map(b => b.dataset.nav),
         statDone: (document.getElementById('bsStatDone') || {}).textContent || '',
+        statOnline: (document.getElementById('bsStatOnline') || {}).textContent || '',
+        statFocus: (document.getElementById('bsStatFocus') || {}).textContent || '',
+        lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+        viewHidden: document.getElementById('bsRoomView').hidden,
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
         rooms: document.querySelectorAll('#bsRoomGrid .bs-room').length,
         likeText: document.querySelector('.bs-like-btn .bs-num') ? document.querySelector('.bs-like-btn .bs-num').textContent.trim() : '',
         vents: document.querySelectorAll('#bsVentList .bs-vent').length,
@@ -613,9 +1357,13 @@ async function main() {
       };
     })()`);
     check('刷新后仍停留在伴学空间', afterReload.buddyVisible === true && afterReload.pageTitle === '伴学空间（Demo）' && afterReload.navActive.indexOf('buddy') >= 0, afterReload);
-    check('刷新后演示数据恢复初始态（4 房间 / 点赞 18 / 6 条树洞 / 统计归零）',
-      afterReload.rooms === 4 && afterReload.likeText === '18' && afterReload.vents === 6 && afterReload.statDone === '0 次 · 0 分钟' && afterReload.firstVent.indexOf('熬夜') >= 0,
-      afterReload);
+    check('刷新后演示数据恢复初始态（4 房间 / 点赞 18 / 6 条树洞 / 回到大厅且统计复位）',
+      afterReload.rooms === 4 && afterReload.likeText === '18' && afterReload.vents === 6 &&
+      afterReload.statDone === '—' && afterReload.statOnline === '—' && afterReload.statFocus === '未开始' &&
+      afterReload.lobbyHidden === false && afterReload.viewHidden === true &&
+      afterReload.firstVent.indexOf('熬夜') >= 0, afterReload);
+    check('刷新后重新读取实时配置并回到「实时服务就绪」',
+      afterReload.bannerState === 'ok' && afterReload.bannerText.indexOf('实时服务就绪') >= 0, afterReload.bannerText);
 
     const regress = await evaluate(`(async () => {
       const clickNav = (k) => document.querySelector('.nav-item[data-nav="' + k + '"]').click();
@@ -630,13 +1378,13 @@ async function main() {
       const fitnessOn = !document.getElementById('viewFitness').hidden && document.getElementById('viewBuddy').hidden;
       clickNav('buddy');
       await new Promise(r => setTimeout(r, 300));
-      const buddyBack = !document.getElementById('viewBuddy').hidden && !document.getElementById('viewFitness').hidden === false;
+      const buddyBack = !document.getElementById('viewBuddy').hidden && document.getElementById('viewFitness').hidden;
       return { tasksOn, pomoOn, fitnessOn, buddyBack };
     })()`);
     check('任务管理 / 番茄钟 / 健身中心仍可正常切换，再回伴学空间也正常',
       regress.tasksOn === true && regress.pomoOn === true && regress.fitnessOn === true && regress.buddyBack === true, regress);
 
-    check('全程无未捕获 JS 错误', pageErrors.length === 0, pageErrors.slice(0, 3));
+    check('全程无未捕获 JS 错误', pageErrors.length === 0, pageErrors.slice(0, 5));
 
     console.log(`\n===== 伴学空间界面验收：通过 ${passed} 项，失败 ${failures.length} 项 =====`);
     if (failures.length) { failures.forEach((f) => console.log('  x ' + f)); process.exitCode = 1; }

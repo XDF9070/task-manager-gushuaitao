@@ -990,6 +990,10 @@
   }
 
   function setView(view) {
+    // 离开伴学空间时按组件卸载处理：退出房间、untrack 并移除 Realtime 频道
+    if (state.view === 'buddy' && view !== 'buddy' && window.BuddySpace && typeof window.BuddySpace.close === 'function') {
+      window.BuddySpace.close();
+    }
     const titleKey = view;
     // 看板视图是任务管理的子模式，单独做成导航入口
     if (view === 'kanban') {

@@ -680,6 +680,45 @@ app.post('/api/register', async (req, res) => {
   });
 });
 
+// ------------------------------------------------------------
+// Realtime Presence 公共配置（伴学空间 · 云自习室同桌计时）
+// 只下发 anon / publishable key（设计上可公开），service_role 永不离开服务端。
+// 未配置公共密钥时不报错：前端自动降级为本地单人计时。
+// ------------------------------------------------------------
+const REALTIME_URL = (process.env.SUPABASE_URL || 'https://kjbykpzbgypwnactmnos.supabase.co').trim().replace(/\/+$/, '');
+const REALTIME_ANON_KEY = (() => {
+  const anon = (process.env.SUPABASE_ANON_KEY || '').trim();
+  const svc = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!anon || !/^https?:\/\//i.test(REALTIME_URL)) return '';
+  if (svc && anon === svc) return '';
+  return anon;
+})();
+
+app.get('/api/realtime/config', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const session = getSession(req);
+    const user = session && session.version === 2 && session.name
+      ? {
+          id: session.rosterId || ('u_' + crypto.createHash('sha256').update(session.name).digest('hex').slice(0, 12)),
+          name: session.name
+        }
+      : null;
+    const enabled = !!(user && REALTIME_ANON_KEY);
+    res.json({
+      success: true,
+      authenticated: !!user,
+      realtimeConfigured: !!REALTIME_ANON_KEY,
+      user,
+      realtime: enabled
+        ? { enabled: true, url: REALTIME_URL, anonKey: REALTIME_ANON_KEY }
+        : { enabled: false, url: '', anonKey: '', reason: !user ? 'NOT_LOGGED_IN' : 'PUBLIC_KEY_MISSING' }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, code: 'REALTIME_CONFIG_ERROR', message: '读取实时配置失败' });
+  }
+});
+
 app.get('/api/auth/status', (req, res) => {
   const session = getSession(req);
   res.setHeader('Cache-Control', 'no-store');
