@@ -1,5 +1,5 @@
 /* ============================================================
-   伴学空间（Demo）· 独立样式
+   伴学空间 · 独立样式
    ------------------------------------------------------------
    单页三合一：云自习室 / 学习晒图 / 树洞对讲机
    仅配合 buddy-space.js 使用，全部类名以 bs- 前缀隔离，
@@ -1033,6 +1033,178 @@
   color: var(--danger);
 }
 
+/* ============================================================
+   4) 学习晒图 / 树洞对讲机 · 真实数据（状态条、发布表单、图片预览）
+   ============================================================ */
+.bs-feed-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.bs-feed-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.bs-feed-banner[data-state="ok"] .bs-feed-dot {
+  background: var(--success);
+  box-shadow: 0 0 0 3px var(--success-soft);
+}
+.bs-feed-banner[data-state="loading"] .bs-feed-dot {
+  background: var(--warning);
+  animation: bs-pulse 1.1s ease-in-out infinite;
+}
+.bs-feed-banner[data-state="error"],
+.bs-feed-banner[data-state="setup"] {
+  border-color: var(--warning);
+  color: var(--text);
+}
+.bs-feed-banner[data-state="error"] .bs-feed-dot,
+.bs-feed-banner[data-state="setup"] .bs-feed-dot { background: var(--warning); }
+.bs-feed-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bs-feed-refresh { padding: 5px 10px; font-size: 11.5px; }
+
+.bs-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.bs-post-composer {
+  position: static;
+  margin: 0;
+}
+.bs-post-composer .bs-composer-row { grid-template-columns: minmax(0, 1fr) 150px; }
+.bs-post-composer .bs-field-wide { min-width: 0; }
+.bs-post-upload {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.bs-upload-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+.bs-upload-btn { cursor: pointer; }
+.bs-upload-name {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.bs-post-preview { display: flex; min-width: 0; }
+.bs-post-preview[hidden] { display: none; }
+.bs-post-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 220px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  object-fit: contain;
+  background: var(--bg-soft);
+}
+.bs-post-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.bs-post-del {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.16s, color 0.16s;
+}
+.bs-post-del:hover { background: var(--danger-soft); color: var(--danger); }
+.bs-post-tip {
+  margin: -2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--danger);
+  word-break: break-word;
+}
+.bs-post-tip:empty { display: none; }
+.bs-post.is-new { animation: bs-pop 0.35s ease; }
+
+.bs-cover--img {
+  padding: 0;
+  background: #0f1224;
+  border-bottom: 1px solid var(--border);
+}
+.bs-cover--img::before,
+.bs-cover--img::after { display: none; }
+.bs-cover--img img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.bs-cover--img .bs-cover-tag {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  z-index: 2;
+  background: rgba(15, 18, 36, 0.62);
+  color: #fff;
+}
+.bs-cover--daily {
+  background-color: #f4f5fb;
+  background: linear-gradient(140deg, #f4f5fb 0%, #e8ecfa 56%, #f7f1ff 100%);
+  --cover-line: rgba(98, 86, 224, 0.1);
+  --cover-margin: rgba(98, 86, 224, 0.2);
+}
+.bs-cover--daily .bs-cover-mark { color: #4a4f78; }
+
+.bs-form-msg { flex: 1 1 auto; min-width: 0; word-break: break-word; }
+.bs-form-msg.is-ok { color: var(--success); }
+
+.bs-vent-del {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.16s, color 0.16s;
+}
+.bs-vent-del:hover { background: var(--danger-soft); color: var(--danger); }
+
 @keyframes bs-pop {
   0% { opacity: 0; transform: translateY(4px); }
   100% { opacity: 1; transform: translateY(0); }
@@ -1066,6 +1238,9 @@
   .bs-elapsed { font-size: 18px; }
   .bs-post-grid { grid-template-columns: minmax(0, 1fr); }
   .bs-composer-row { grid-template-columns: 1fr 1fr; }
+  .bs-post-composer .bs-composer-row { grid-template-columns: 1fr; }
+  .bs-feed-banner { align-items: flex-start; }
+  .bs-post-upload .bs-upload-name { flex-basis: 100%; order: 3; white-space: normal; }
 }
 
 /* 深色主题下封面略微压暗，避免突兀 */

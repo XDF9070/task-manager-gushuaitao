@@ -77,7 +77,7 @@
     album: '我的相册',
     body: '身体数据',
     fitness: '健身中心',
-    buddy: '伴学空间（Demo）',
+    buddy: '伴学空间',
     settings: '个性化设置',
     ai: 'AI 任务助手'
   };

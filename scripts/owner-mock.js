@@ -17,6 +17,8 @@ const http = require('http');
 const crypto = require('crypto');
 
 const PORT = Number(process.env.MOCK_PORT || 3311);
+// 测试开关：模拟尚未执行 migration-v11-buddy-space.sql（伴学空间表不存在）
+let HIDE_BUDDY = process.env.MOCK_HIDE_BUDDY === '1';
 
 const U = {
   admin: '11111111-1111-4111-8111-111111111111',
@@ -35,7 +37,11 @@ const TABLES = {
   body_measurements: ['id', 'measured_at', 'weight_kg', 'bmi', 'body_fat_percent', 'fat_mass_kg', 'muscle_mass_kg', 'skeletal_muscle_kg', 'water_percent', 'bone_mass_kg', 'basal_metabolism', 'visceral_fat_level', 'protein_percent', 'source', 'notes', 'created_at', 'updated_at', 'owner_id'],
   albums: ['id', 'album_name', 'created_at', 'owner_id'],
   photos: ['id', 'album_id', 'album_name', 'photo_name', 'photo_path', 'photo_size', 'photo_type', 'description', 'created_at', 'owner_id'],
-  user_settings: ['id', 'user_key', 'background_photo_id', 'background_name', 'prefs', 'created_at', 'updated_at']
+  user_settings: ['id', 'user_key', 'background_photo_id', 'background_name', 'prefs', 'created_at', 'updated_at'],
+  buddy_posts: ['id', 'author_id', 'author_name', 'tag', 'title', 'image_path', 'image_type', 'image_size', 'created_at'],
+  buddy_post_likes: ['id', 'post_id', 'user_id', 'created_at'],
+  buddy_post_comments: ['id', 'post_id', 'author_id', 'author_name', 'content', 'created_at'],
+  buddy_vents: ['id', 'author_id', 'nick', 'tag', 'content', 'created_at']
 };
 
 const INT_TABLES = new Set(['tasks', 'subtasks', 'categories', 'task_events', 'pomodoro_sessions']);
@@ -85,6 +91,24 @@ const DB = {
   ],
   user_settings: [
     { id: '77777777-7777-4777-8777-777777777771', user_key: U.admin, background_photo_id: null, background_name: null, prefs: {}, created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-01T00:00:00.000Z' }
+  ],
+  // 伴学空间（v11）：学习晒图 / 点赞 / 评论 / 树洞（服务端经 service_role 访问）
+  buddy_posts: [
+    { id: '88888888-8888-4888-8888-888888888881', author_id: U.zhang, author_name: '张三', tag: '高等数学', title: '高数第三章错题本整理完毕，终于把级数捋顺了', image_path: null, image_type: null, image_size: null, created_at: dayAgo(0.05) },
+    { id: '88888888-8888-4888-8888-888888888882', author_id: U.li, author_name: '李四', tag: '自习打卡', title: '图书馆四楼靠窗位，下午的光线太适合刷题了', image_path: null, image_type: null, image_size: null, created_at: dayAgo(0.3) }
+  ],
+  buddy_post_likes: [
+    { id: '99999999-9999-4999-8999-999999999991', post_id: '88888888-8888-4888-8888-888888888881', user_id: U.admin, created_at: dayAgo(0.04) },
+    { id: '99999999-9999-4999-8999-999999999992', post_id: '88888888-8888-4888-8888-888888888881', user_id: U.li, created_at: dayAgo(0.03) }
+  ],
+  buddy_post_comments: [
+    { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', post_id: '88888888-8888-4888-8888-888888888881', author_id: U.li, author_name: '李四', content: '求分享错题模板！', created_at: dayAgo(0.04) },
+    { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2', post_id: '88888888-8888-4888-8888-888888888881', author_id: U.admin, author_name: '顾帅涛', content: '字好工整', created_at: dayAgo(0.03) }
+  ],
+  buddy_vents: [
+    { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1', author_id: U.zhang, nick: '匿名 · 夜猫子', tag: '焦虑', content: '明天要交课程设计开题，脑子里还是一团浆糊，有人一起熬夜吗？', created_at: dayAgo(0.01) },
+    { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2', author_id: U.li, nick: '小柚', tag: '打气', content: '连续 7 天早起背单词成功！原来坚持真的会有感觉，大家加油。', created_at: dayAgo(0.05) },
+    { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3', author_id: U.admin, nick: '阿泽', tag: '日常', content: '图书馆四楼靠窗的位置下午三点阳光刚刚好。', created_at: dayAgo(0.1) }
   ]
 };
 
@@ -99,7 +123,8 @@ const UNIQUE = {
   categories: [['owner_id', 'name']],
   photos: [['photo_path']],
   visitor_roster: [['name']],
-  user_settings: [['user_key']]
+  user_settings: [['user_key']],
+  buddy_post_likes: [['post_id', 'user_id']]
 };
 
 function nextId(table) {
@@ -288,7 +313,7 @@ function handleRest(req, res, table, params) {
       body = txt ? JSON.parse(txt) : null;
     } catch (_) { body = null; }
 
-    if (!TABLES[table]) {
+    if (!TABLES[table] || (HIDE_BUDDY && String(table).indexOf('buddy_') === 0)) {
       return pgErr(res, 404, 'PGRST205', `Could not find the table 'public.${table}' in the schema cache`);
     }
 
@@ -476,7 +501,11 @@ const server = http.createServer((req, res) => {
   const p = decodeURIComponent(u.pathname);
 
   if (p === '/__dump' && req.method === 'GET') {
-    return sendJSON(res, { db: DB, storageKeys: Array.from(STORAGE.keys()), users: U });
+    return sendJSON(res, { db: DB, storageKeys: Array.from(STORAGE.keys()), users: U, hideBuddy: HIDE_BUDDY });
+  }
+  if (p === '/__hide-buddy' && req.method === 'POST') {
+    HIDE_BUDDY = u.searchParams.get('on') === '1';
+    return sendJSON(res, { ok: true, hideBuddy: HIDE_BUDDY });
   }
   if (p.startsWith('/rest/v1/')) {
     const table = p.replace('/rest/v1/', '').split('/')[0];

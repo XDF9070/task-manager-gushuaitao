@@ -1074,6 +1074,9 @@ app.get(['/', '/index.html'], (req, res, next) => {
   });
 });
 
+// 伴学空间：学习晒图 / 树洞对讲机（真实持久化 + 私有 Storage）
+app.use('/api/buddy', require('./routes/buddy-space'));
+
 // 原有用户设置与业务应用保持不动。
 app.use(require('./routes/user-settings'));
 app.use(require('./server'));

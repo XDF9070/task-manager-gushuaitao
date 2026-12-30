@@ -275,7 +275,7 @@ body {
   color: var(--text-2);
 }
 
-/* 伴学空间（Demo）入口：文案不换行 */
+/* 伴学空间入口：文案不换行 */
 .nav-item.nav-demo span {
   white-space: nowrap;
   overflow: hidden;

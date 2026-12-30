@@ -1,5 +1,5 @@
 /* ============================================================
-   伴学空间（Demo）· 云自习室 Realtime Presence + 本地演示
+   伴学空间 · 云自习室 Realtime Presence + 学习晒图 + 树洞对讲机
    ------------------------------------------------------------
    · 单页三合一：云自习室 / 学习晒图 / 树洞对讲机（顶部小 Tab 切换）
    · 云自习室：基于 Supabase Realtime Presence 的真实同桌计时
@@ -9,7 +9,11 @@
        - 1 秒定时器按 Date.now() - joined_at 实时显示「已专注 HH:MM:SS」
        - 在线人数 = onlineUsers.length（不再使用预设假人数）
        - 未登录 / 未配置公共密钥 / 连接失败：提示并降级为本地单人计时
-   · 学习晒图 / 树洞对讲机：仍为本地假数据，只存在内存，刷新即恢复
+   · 学习晒图：真实读写 /api/buddy/posts*（Supabase buddy_posts 等表 + 私有桶 buddy）
+       - 发布（标题 + 标签 + 可选图片，前端压缩后以 data URL 上传）
+       - 点赞 / 取消点赞（服务端幂等切换）、评论、作者或管理员删除
+   · 树洞对讲机：真实读写 /api/buddy/vents（Supabase buddy_vents 表，默认匿名）
+   · 未登录 / 未执行 migration-v11-buddy-space.sql / 请求失败：显示提示，不再回退假数据
    · 不修改任务 / 番茄钟 / 健身中心等既有逻辑与表结构
    · 对外暴露 window.BuddySpace.open() / close()
    ============================================================ */
@@ -48,52 +52,21 @@
     }
   ];
 
-  var POST_PRESET = [
-    {
-      id: 'p1', tone: 'math', tag: '高等数学', mark: '错题本 · Ch.3',
-      title: '高数第三章错题本整理完毕，终于把级数捋顺了',
-      author: '小林同学', time: '2 小时前', likes: 18, liked: false,
-      comments: [
-        { who: '阿泽', text: '字好工整，求分享错题模板！' },
-        { who: '柚子', text: '级数那章我也刚啃完，共鸣了。' }
-      ]
-    },
-    {
-      id: 'p2', tone: 'desk', tag: '自习打卡', mark: '图书馆 · 4F',
-      title: '图书馆四楼靠窗位，下午的光线太适合刷题了',
-      author: '阿泽', time: '5 小时前', likes: 12, liked: false,
-      comments: [
-        { who: '可可', text: '这个位置我也常去，插座很多。' }
-      ]
-    },
-    {
-      id: 'p3', tone: 'english', tag: '四六级', mark: 'Word List 12',
-      title: '六级 List 12 默写全对，奖励自己一杯热美式',
-      author: '柚子', time: '昨天 21:10', likes: 26, liked: false,
-      comments: [
-        { who: '小林同学', text: '太强了，我还在 List 8 挣扎。' }
-      ]
-    },
-    {
-      id: 'p4', tone: 'code', tag: '数据结构', mark: 'RB-Tree 旋转笔记',
-      title: '手绘红黑树旋转过程，图一遍就记住了',
-      author: '代码苦手', time: '昨天 19:40', likes: 9, liked: false,
-      comments: []
-    }
-  ];
-
-  var VENT_PRESET = [
-    { id: 'v1', name: '匿名 · 夜猫子', tag: '焦虑', time: '8 分钟前', text: '明天要交课程设计开题，脑子里还是一团浆糊，有人一起熬夜吗？' },
-    { id: 'v2', name: '小柚', tag: '打气', time: '21 分钟前', text: '连续 7 天早起背单词成功！原来坚持真的会有感觉，大家加油。' },
-    { id: 'v3', name: '匿名 · 小海豹', tag: '求助', time: '36 分钟前', text: '高数级数那一章怎么都听不懂，求推荐网课或者好用的笔记。' },
-    { id: 'v4', name: '阿泽', tag: '日常', time: '1 小时前', text: '图书馆四楼靠窗的位置下午三点阳光刚刚好，适合写作业。' },
-    { id: 'v5', name: '匿名 · 一只鱼', tag: '焦虑', time: '2 小时前', text: '看到室友进度比我快好多，有点慌，怎么调整心态啊……' },
-    { id: 'v6', name: '可可', tag: '打气', time: '3 小时前', text: '体测 800 米终于及格了，奖励自己一杯奶茶。' }
-  ];
-
+  /* ================= 晒图 / 树洞 表单常量 ================= */
+  var POST_TAGS = ['高等数学', '四六级', '数据结构', '自习打卡', '日常记录'];
+  var POST_TONE = {
+    '高等数学': 'math', '四六级': 'english', '数据结构': 'code',
+    '自习打卡': 'desk', '日常记录': 'daily'
+  };
   var VENT_TAGS = ['焦虑', '求助', '打气', '日常'];
   var VENT_TAG_CLASS = { '焦虑': 'anxious', '求助': 'help', '打气': 'cheer', '日常': 'daily' };
   var VENT_MAX = 140;
+  var POST_TITLE_MAX = 60;
+  var COMMENT_MAX = 80;
+  var NICK_MAX = 12;
+  var IMG_EDGE = 1280;              // 上传前压缩：最长边不超过 1280px
+  var IMG_MAX_RAW = 10 * 1024 * 1024; // 选图原始大小上限
+  var IMG_MAX_DATAURL = 2700000;    // 压缩后 data URL 字符上限（约 2 MB 原图）
 
   var TABS = [
     { key: 'room', label: '云自习室' },
@@ -115,7 +88,23 @@
   var ticker = null;
   var memberRefs = {};
   var postRefs = {};
-  var seq = 0;
+  var feed = {
+    loaded: false,
+    loading: null,
+    ready: null,      // null 未加载 / true 可用 / false 不可用（未迁移或接口错误）
+    code: '',
+    message: '',
+    errText: '',      // 刷新失败但保留了旧数据时的提示
+    seq: 0,
+    lastAt: 0
+  };
+  var feedPoll = null;
+  var postImageData = null;  // 已压缩好的 data URL
+  var postImageToken = 0;
+  var pendingLike = {};
+  var pendingDelete = {};
+  var postBusy = false;
+  var ventBusy = false;
 
   /* Realtime Presence 状态：任一时刻只保留当前房间的一个频道 */
   var rt = {
@@ -282,17 +271,21 @@
       return '<option value="' + t + '">' + t + '</option>';
     }).join('');
 
+    var postTagOptions = POST_TAGS.map(function (t) {
+      return '<option value="' + t + '">' + t + '</option>';
+    }).join('');
+
     return '' +
       '<div class="bs-page">' +
         '<header class="bs-head">' +
           '<div class="bs-head-main">' +
-            '<h2 class="bs-title">伴学空间<span class="bs-demo-tag">Demo</span></h2>' +
-            '<p class="bs-sub">云自习室已接入 Supabase Realtime Presence，实时显示同桌在线与各自的专注时长；学习晒图、树洞对讲机仍为本地演示数据，刷新即恢复。</p>' +
+            '<h2 class="bs-title">伴学空间</h2>' +
+            '<p class="bs-sub">云自习室基于 Supabase Realtime Presence 实时同桌计时；学习晒图与树洞对讲机写入 Supabase 数据库、对全体同学可见，图片存私有桶并按短时签名访问。</p>' +
           '</div>' +
-          '<span class="bs-data-badge"><i></i>演示数据 / V4 规划接入 Storage 与 RLS</span>' +
+          '<span class="bs-data-badge"><i></i>真实数据 · Supabase Realtime / Storage / RLS</span>' +
         '</header>' +
 
-        '<div class="bs-tabs" role="tablist" aria-label="伴学空间演示切换">' + tabBtns + '</div>' +
+        '<div class="bs-tabs" role="tablist" aria-label="伴学空间板块切换">' + tabBtns + '</div>' +
 
         /* ---------- 云自习室 ---------- */
         '<section class="bs-panel" data-bs-panel="room" role="tabpanel">' +
@@ -336,12 +329,42 @@
 
         /* ---------- 学习晒图 ---------- */
         '<section class="bs-panel" data-bs-panel="gallery" role="tabpanel" hidden>' +
+          '<div class="bs-feed-banner" id="bsGalleryBanner" data-state="loading" role="status" aria-live="polite">' +
+            '<span class="bs-feed-dot" aria-hidden="true"></span>' +
+            '<span class="bs-feed-text" id="bsGalleryBannerText">正在读取晒图…</span>' +
+            '<button type="button" class="bs-btn bs-feed-refresh" id="bsGalleryRetry">刷新</button>' +
+          '</div>' +
+          '<form class="bs-composer bs-post-composer" id="bsPostForm" autocomplete="off">' +
+            '<h3>晒一下今天的学习</h3>' +
+            '<p class="bs-composer-sub">标题必填，可附 1 张图片（JPG / PNG / WebP，自动压缩到 2 MB 内）；发布后所有同学都看得到。</p>' +
+            '<div class="bs-composer-row">' +
+              '<label class="bs-field bs-field-wide"><span>标题（最多 ' + POST_TITLE_MAX + ' 字）</span><input class="bs-input" id="bsPostTitle" type="text" maxlength="' + POST_TITLE_MAX + '" placeholder="今天完成了什么？"></label>' +
+              '<label class="bs-field"><span>标签</span><select class="bs-select" id="bsPostTag">' + postTagOptions + '</select></label>' +
+            '</div>' +
+            '<div class="bs-post-upload">' +
+              '<label class="bs-btn bs-upload-btn" for="bsPostImage">选择图片</label>' +
+              '<input class="bs-upload-input" id="bsPostImage" type="file" accept="image/jpeg,image/png,image/webp">' +
+              '<span class="bs-upload-name" id="bsPostImageName">未选择图片（可选）</span>' +
+              '<button type="button" class="bs-btn bs-upload-clear" id="bsPostImageClear" hidden>移除</button>' +
+            '</div>' +
+            '<div class="bs-post-preview" id="bsPostPreview" hidden><img id="bsPostPreviewImg" alt="待发布图片预览"></div>' +
+            '<div class="bs-composer-foot">' +
+              '<span class="bs-form-msg" id="bsPostMsg" role="status"></span>' +
+              '<button type="submit" class="bs-btn bs-btn-primary" id="bsPostSubmit">发布晒图</button>' +
+            '</div>' +
+          '</form>' +
           '<div class="bs-post-grid" id="bsPostGrid"></div>' +
-          '<p class="bs-footnote">演示说明：封面为纯 CSS 占位图，点赞（本地 +1）与评论只保存在当前页面内存，不会写入 Supabase。</p>' +
+          '<div class="bs-empty" id="bsPostEmpty" hidden>还没有人晒图，来发布第一条学习记录吧。</div>' +
+          '<p class="bs-footnote">晒图、点赞、评论会真实写入 Supabase（buddy_posts / buddy_post_likes / buddy_post_comments），所有登录同学可见；只有作者本人或管理员可以删除。</p>' +
         '</section>' +
 
         /* ---------- 树洞对讲机 ---------- */
         '<section class="bs-panel" data-bs-panel="radio" role="tabpanel" hidden>' +
+          '<div class="bs-feed-banner" id="bsRadioBanner" data-state="loading" role="status" aria-live="polite">' +
+            '<span class="bs-feed-dot" aria-hidden="true"></span>' +
+            '<span class="bs-feed-text" id="bsRadioBannerText">正在读取树洞…</span>' +
+            '<button type="button" class="bs-btn bs-feed-refresh" id="bsRadioRetry">刷新</button>' +
+          '</div>' +
           '<div class="bs-radio">' +
             '<div class="bs-radio-feed">' +
               '<div class="bs-chips" id="bsVentChips" role="group" aria-label="按标签筛选树洞"></div>' +
@@ -350,20 +373,20 @@
             '</div>' +
             '<form class="bs-composer" id="bsVentForm" autocomplete="off">' +
               '<h3>也来吐槽一句</h3>' +
-              '<p class="bs-composer-sub">匿名或留个昵称，内容只保存在本页内存，不会发到任何服务器。</p>' +
+              '<p class="bs-composer-sub">匿名或留个昵称。内容会保存到 Supabase 树洞并对所有同学可见，默认匿名，请勿填写真实隐私信息。</p>' +
               '<textarea class="bs-textarea" id="bsVentText" rows="4" maxlength="' + VENT_MAX + '" placeholder="今天有什么想说的……（最多 ' + VENT_MAX + ' 字）" aria-label="吐槽内容"></textarea>' +
               '<div class="bs-composer-row">' +
                 '<label class="bs-field"><span>标签</span><select class="bs-select" id="bsVentTag">' + tagOptions + '</select></label>' +
-                '<label class="bs-field"><span>昵称（可不填）</span><input class="bs-input" id="bsVentNick" type="text" maxlength="12" placeholder="匿名同学"></label>' +
+                '<label class="bs-field"><span>昵称（可不填）</span><input class="bs-input" id="bsVentNick" type="text" maxlength="' + NICK_MAX + '" placeholder="匿名同学"></label>' +
               '</div>' +
               '<div class="bs-composer-foot">' +
                 '<span class="bs-count bs-num" id="bsVentCount">0 / ' + VENT_MAX + '</span>' +
-                '<button type="submit" class="bs-btn bs-btn-primary">投递到树洞</button>' +
+                '<button type="submit" class="bs-btn bs-btn-primary" id="bsVentSubmit">投递到树洞</button>' +
               '</div>' +
               '<p class="bs-form-msg" id="bsVentMsg" hidden></p>' +
             '</form>' +
           '</div>' +
-          '<p class="bs-footnote">演示说明：树洞内容均为预设示例，新吐槽只保存在本地内存；请勿在演示中输入真实隐私信息。</p>' +
+          '<p class="bs-footnote">树洞内容真实保存在 Supabase（buddy_vents），所有登录同学可见；不填昵称统一显示「匿名同学」，不会公开登录姓名；作者本人或管理员可删除自己的内容。</p>' +
         '</section>' +
       '</div>';
   }
@@ -1093,23 +1116,254 @@
     }
   }
 
+  /* ================= 晒图 / 树洞 · 数据接口 ================= */
+  function apiFetch(url, opts) {
+    opts = opts || {};
+    var init = {
+      method: opts.method || 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {}
+    };
+    if (opts.body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+    return fetch(url, init).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (j) {
+        if (!res.ok || (j && j.success === false)) {
+          var msg = (j && j.message) || ('请求失败（HTTP ' + res.status + '）');
+          var err = new Error(msg);
+          err.code = (j && j.code) || ('HTTP_' + res.status);
+          err.status = res.status;
+          throw err;
+        }
+        return j || {};
+      });
+    });
+  }
+
+  function fmtRelTime(iso) {
+    var t = Date.parse(iso || '');
+    if (!isFinite(t)) return '';
+    var now = Date.now();
+    var diff = now - t;
+    if (diff < 0) diff = 0;
+    if (diff < 60 * 1000) return '刚刚';
+    if (diff < 3600 * 1000) return Math.floor(diff / 60000) + ' 分钟前';
+    if (diff < 24 * 3600 * 1000) return Math.floor(diff / 3600000) + ' 小时前';
+    var d = new Date(t);
+    var hm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    var today = new Date(now);
+    var startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+    if (t >= startOfToday - 86400000 && t < startOfToday) return '昨天 ' + hm;
+    return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hm;
+  }
+
+  function toneOfTag(tag) {
+    return POST_TONE[tag] || 'daily';
+  }
+
+  function normalizePost(p) {
+    p = p || {};
+    return {
+      id: String(p.id == null ? '' : p.id),
+      tone: p.tone || toneOfTag(p.tag),
+      tag: p.tag || '自习打卡',
+      mark: p.mark || '',
+      title: p.title || '',
+      author: p.author || '同学',
+      createdAt: p.created_at || p.createdAt || '',
+      likes: Number(p.likes) || 0,
+      liked: !!p.liked,
+      mine: !!p.mine,
+      image: p.image || null,
+      comments: (p.comments || []).map(function (c) {
+        return {
+          id: c.id != null ? String(c.id) : '',
+          who: c.who || '同学',
+          text: c.text || '',
+          createdAt: c.created_at || c.createdAt || '',
+          mine: !!c.mine
+        };
+      })
+    };
+  }
+
+  function normalizeVent(v) {
+    v = v || {};
+    return {
+      id: String(v.id == null ? '' : v.id),
+      name: v.name || '匿名同学',
+      tag: v.tag || '日常',
+      text: v.text || '',
+      createdAt: v.created_at || v.createdAt || '',
+      mine: !!v.mine
+    };
+  }
+
+  function renderFeedBanners() {
+    if (!els.galleryBanner) return;
+    var st = 'ok';
+    var gText = '';
+    var rText = '';
+    if (feed.loading && !feed.loaded) {
+      st = 'loading';
+      gText = '正在读取晒图…';
+      rText = '正在读取树洞…';
+    } else if (feed.ready === false) {
+      st = feed.code === 'NO_BUDDY_MIGRATION' ? 'setup' : 'error';
+      gText = feed.message || '晒图加载失败，请点击「刷新」重试';
+      rText = feed.message || '树洞加载失败，请点击「刷新」重试';
+    } else if (feed.errText) {
+      st = 'error';
+      gText = feed.errText;
+      rText = feed.errText;
+    } else {
+      st = 'ok';
+      gText = '晒图已同步 · 共 ' + posts.length + ' 条 · 所有同学可见';
+      rText = '树洞已同步 · 共 ' + vents.length + ' 条 · 默认匿名';
+    }
+    els.galleryBanner.dataset.state = st;
+    els.galleryBannerText.textContent = gText;
+    if (els.radioBanner) {
+      els.radioBanner.dataset.state = st;
+      els.radioBannerText.textContent = rText;
+    }
+  }
+
+  function loadFeed(force) {
+    if (feed.loading && !force) return feed.loading;
+    var mySeq = ++feed.seq;
+    feed.errText = '';
+    if (!feed.loaded) renderFeedBanners();
+    var p = apiFetch('/api/buddy/feed')
+      .then(function (j) {
+        if (mySeq !== feed.seq) return;
+        feed.loaded = true;
+        feed.lastAt = Date.now();
+        feed.errText = '';
+        if (j.ready === false) {
+          feed.ready = false;
+          feed.code = j.code || 'NO_BUDDY_MIGRATION';
+          feed.message = '伴学空间数据表尚未初始化：请在 Supabase → SQL Editor 执行 ' +
+            (j.migration || 'supabase/migration-v11-buddy-space.sql') + '，完成后点击「刷新」。';
+          posts = [];
+          vents = [];
+        } else {
+          feed.ready = true;
+          feed.code = '';
+          feed.message = '';
+          posts = (j.posts || []).map(normalizePost);
+          vents = (j.vents || []).map(normalizeVent);
+        }
+        renderFeed();
+      })
+      .catch(function (err) {
+        if (mySeq !== feed.seq) return;
+        feed.loaded = true;
+        feed.lastAt = Date.now();
+        var msg;
+        if (err && (err.code === 'UNAUTHORIZED' || err.code === 'LOGIN_REQUIRED' || err.status === 401)) {
+          msg = '登录已失效，请重新登录后使用伴学空间。';
+        } else {
+          msg = (err && err.message) || '读取伴学空间数据失败，请稍后重试。';
+        }
+        if (feed.ready === true) {
+          // 已有成功加载的数据：保留页面内容，仅在横幅提示本次刷新失败
+          feed.errText = '刷新失败：' + msg;
+        } else {
+          feed.ready = false;
+          feed.code = (err && err.code) || 'FEED_FAILED';
+          feed.message = msg;
+        }
+        renderFeedBanners();
+      })
+      .then(function () {
+        if (mySeq !== feed.seq) return;
+        feed.loading = null;
+      });
+    feed.loading = p;
+    return p;
+  }
+
+  function renderFeed() {
+    renderFeedBanners();
+    renderPosts();
+    renderVents(null);
+    updateTabCounts();
+  }
+
+  function stopFeedPoll() {
+    if (feedPoll) { clearInterval(feedPoll); feedPoll = null; }
+  }
+
+  function startFeedPoll() {
+    stopFeedPoll();
+    feedPoll = setInterval(function () {
+      if (!active || document.hidden) return;
+      if (activeTab !== 'gallery' && activeTab !== 'radio') return;
+      if (feed.loading) return;
+      loadFeed(false);
+    }, 25000);
+  }
+
+  function maybeRefreshFeed() {
+    if (!feed.loaded) { loadFeed(false); return; }
+    if (!feed.loading && Date.now() - feed.lastAt > 15000) loadFeed(false);
+  }
+
   /* ================= 学习晒图 ================= */
+  function setPostMsg(msg, ok) {
+    if (!els.postMsg) return;
+    els.postMsg.textContent = msg || '';
+    els.postMsg.classList.toggle('is-ok', !!ok);
+  }
+
+  function setPostTip(postId, msg) {
+    var ref = postRefs[postId];
+    if (ref && ref.tip) ref.tip.textContent = msg || '';
+  }
+
   function buildComment(c) {
     var li = h('li', 'bs-comment');
-    li.appendChild(h('b', null, c.who));
-    li.appendChild(document.createTextNode(c.text));
+    li.appendChild(h('b', null, c.mine ? '我' : (c.who || '同学')));
+    li.appendChild(document.createTextNode(c.text || ''));
     return li;
   }
 
-  function renderPosts() {
+  function syncLikeUi(post, ref) {
+    if (!post || !ref) return;
+    ref.likeBtn.classList.toggle('is-liked', !!post.liked);
+    ref.likeBtn.setAttribute('aria-pressed', post.liked ? 'true' : 'false');
+    ref.likeBtn.setAttribute('aria-label', post.liked ? '取消点赞' : '点赞');
+    ref.likeText.textContent = String(post.likes);
+  }
+
+  function renderPosts(newId) {
+    if (!els.postGrid) return;
     els.postGrid.textContent = '';
+    postRefs = {};
+    if (els.postEmpty) els.postEmpty.hidden = !(feed.ready === true && posts.length === 0);
+
     posts.forEach(function (post) {
-      var card = h('article', 'bs-post');
+      var card = h('article', 'bs-post' + (post.id === newId ? ' is-new' : ''));
       card.dataset.post = post.id;
 
-      var cover = h('div', 'bs-cover bs-cover--' + post.tone);
-      cover.appendChild(h('span', 'bs-cover-tag', '#' + post.tag));
-      cover.appendChild(h('span', 'bs-cover-mark', post.mark));
+      var cover;
+      if (post.image) {
+        cover = h('div', 'bs-cover bs-cover--img');
+        var img = h('img');
+        img.src = post.image;
+        img.alt = post.title;
+        img.loading = 'lazy';
+        cover.appendChild(img);
+        cover.appendChild(h('span', 'bs-cover-tag', '#' + post.tag));
+      } else {
+        cover = h('div', 'bs-cover bs-cover--' + post.tone);
+        cover.appendChild(h('span', 'bs-cover-tag', '#' + post.tag));
+        if (post.mark) cover.appendChild(h('span', 'bs-cover-mark', post.mark));
+      }
       card.appendChild(cover);
 
       var body = h('div', 'bs-post-body');
@@ -1117,22 +1371,36 @@
 
       var meta = h('div', 'bs-post-meta');
       var author = h('span', 'bs-post-author');
-      author.appendChild(h('span', 'bs-avatar', post.author.slice(0, 1)));
+      author.appendChild(h('span', 'bs-avatar', initialOf(post.author)));
       author.appendChild(h('span', 'bs-author-name', post.author));
       author.appendChild(h('span', 'bs-dot-sep', '·'));
-      author.appendChild(h('span', 'bs-post-time', post.time));
+      author.appendChild(h('span', 'bs-post-time', fmtRelTime(post.createdAt)));
       meta.appendChild(author);
 
-      var likeBtn = h('button', 'bs-like-btn');
+      var actions = h('span', 'bs-post-actions');
+      if (post.mine) {
+        var delBtn = h('button', 'bs-post-del', '删除');
+        delBtn.type = 'button';
+        delBtn.dataset.postDel = post.id;
+        delBtn.title = '删除我的晒图';
+        delBtn.setAttribute('aria-label', '删除我的晒图');
+        actions.appendChild(delBtn);
+      }
+      var likeBtn = h('button', 'bs-like-btn' + (post.liked ? ' is-liked' : ''));
       likeBtn.type = 'button';
       likeBtn.dataset.post = post.id;
-      likeBtn.setAttribute('aria-pressed', 'false');
-      likeBtn.setAttribute('aria-label', '点赞');
+      likeBtn.setAttribute('aria-pressed', post.liked ? 'true' : 'false');
+      likeBtn.setAttribute('aria-label', post.liked ? '取消点赞' : '点赞');
       likeBtn.appendChild(icon('i-heart'));
       var likeText = h('span', 'bs-num', String(post.likes));
       likeBtn.appendChild(likeText);
-      meta.appendChild(likeBtn);
+      actions.appendChild(likeBtn);
+      meta.appendChild(actions);
       body.appendChild(meta);
+
+      var tip = h('p', 'bs-post-tip');
+      tip.setAttribute('role', 'status');
+      body.appendChild(tip);
 
       var commentsHead = h('div', 'bs-comments-head');
       var commentCount = h('span', 'bs-comments-count bs-num', '评论 ' + post.comments.length);
@@ -1147,7 +1415,7 @@
       form.dataset.post = post.id;
       var input = h('input', 'bs-input');
       input.type = 'text';
-      input.maxLength = 60;
+      input.maxLength = COMMENT_MAX;
       input.placeholder = '写句鼓励的话…';
       input.autocomplete = 'off';
       input.setAttribute('aria-label', '评论内容');
@@ -1160,8 +1428,8 @@
       card.appendChild(body);
       els.postGrid.appendChild(card);
       postRefs[post.id] = {
-        likeBtn: likeBtn, likeText: likeText,
-        commentsEl: commentsEl, commentCount: commentCount, input: input
+        likeBtn: likeBtn, likeText: likeText, commentsEl: commentsEl,
+        commentCount: commentCount, input: input, submit: submit, tip: tip
       };
     });
   }
@@ -1170,12 +1438,28 @@
     var post = findPost(postId);
     var ref = postRefs[postId];
     if (!post || !ref) return;
-    post.liked = !post.liked;
-    post.likes += post.liked ? 1 : -1;
-    ref.likeBtn.classList.toggle('is-liked', post.liked);
-    ref.likeBtn.setAttribute('aria-pressed', post.liked ? 'true' : 'false');
-    ref.likeBtn.setAttribute('aria-label', post.liked ? '取消点赞' : '点赞');
-    ref.likeText.textContent = String(post.likes);
+    if (pendingLike[postId]) return;
+    if (feed.ready !== true) {
+      setPostTip(postId, feed.message || '数据尚未就绪，请稍后重试');
+      return;
+    }
+    pendingLike[postId] = true;
+    ref.likeBtn.disabled = true;
+    setPostTip(postId, '');
+    apiFetch('/api/buddy/posts/' + encodeURIComponent(postId) + '/like', { method: 'POST' })
+      .then(function (j) {
+        post.liked = !!j.liked;
+        post.likes = Number(j.likes) || 0;
+        syncLikeUi(post, ref);
+      })
+      .catch(function (err) {
+        setPostTip(postId, (err && err.message) || '操作失败，请稍后重试');
+      })
+      .then(function () {
+        pendingLike[postId] = false;
+        ref.likeBtn.disabled = false;
+        syncLikeUi(post, ref);
+      });
   }
 
   function addComment(postId) {
@@ -1184,14 +1468,206 @@
     if (!post || !ref) return;
     var text = ref.input.value.trim();
     if (!text) { ref.input.focus(); return; }
-    var c = { who: '我', text: text };
-    post.comments.push(c);
-    var li = buildComment(c);
-    li.classList.add('is-new');
-    ref.commentsEl.appendChild(li);
-    ref.commentCount.textContent = '评论 ' + post.comments.length;
-    ref.input.value = '';
-    ref.input.focus();
+    if (feed.ready !== true) {
+      setPostTip(postId, feed.message || '数据尚未就绪，请稍后重试');
+      return;
+    }
+    if (ref.submit.disabled) return;
+    ref.submit.disabled = true;
+    setPostTip(postId, '');
+    apiFetch('/api/buddy/posts/' + encodeURIComponent(postId) + '/comments', {
+      method: 'POST',
+      body: { content: text }
+    }).then(function (j) {
+      var c = j.data || {};
+      var item = {
+        id: c.id != null ? String(c.id) : '',
+        who: c.who || '同学',
+        text: c.text || text,
+        createdAt: c.created_at || '',
+        mine: c.mine !== false
+      };
+      post.comments.push(item);
+      var li = buildComment(item);
+      li.classList.add('is-new');
+      if (ref.commentsEl) ref.commentsEl.appendChild(li);
+      if (ref.commentCount) ref.commentCount.textContent = '评论 ' + post.comments.length;
+      if (postRefs[postId] === ref) {
+        ref.input.value = '';
+        ref.input.focus();
+      }
+    }).catch(function (err) {
+      setPostTip(postId, (err && err.message) || '评论失败，请稍后重试');
+    }).then(function () {
+      if (ref.submit) ref.submit.disabled = false;
+    });
+  }
+
+  function deletePost(postId) {
+    var post = findPost(postId);
+    if (!post || pendingDelete[postId]) return;
+    if (feed.ready !== true) {
+      setPostMsg(feed.message || '数据尚未就绪，请稍后重试');
+      return;
+    }
+    var ok = true;
+    try { ok = window.confirm('确定删除这条晒图吗？删除后不可恢复。'); } catch (_) { ok = true; }
+    if (!ok) return;
+    pendingDelete[postId] = true;
+    apiFetch('/api/buddy/posts/' + encodeURIComponent(postId), { method: 'DELETE' })
+      .then(function () {
+        posts = posts.filter(function (p) { return p.id !== postId; });
+        renderPosts();
+        renderFeedBanners();
+        updateTabCounts();
+        setPostMsg('已删除', true);
+      })
+      .catch(function (err) {
+        setPostMsg((err && err.message) || '删除失败，请稍后重试');
+      })
+      .then(function () { pendingDelete[postId] = false; });
+  }
+
+  /* ---------- 图片选择：本地压缩为 JPEG data URL（最长边 ≤ 1280px，≤ 2 MB） ---------- */
+  function defaultUploadName() { return '未选择图片（可选）'; }
+
+  function clearPostImage() {
+    postImageToken += 1;
+    postImageData = null;
+    if (els.postImage) { try { els.postImage.value = ''; } catch (_) {} }
+    if (els.postPreview) els.postPreview.hidden = true;
+    if (els.postPreviewImg) els.postPreviewImg.removeAttribute('src');
+    if (els.postImageName) els.postImageName.textContent = defaultUploadName();
+    if (els.postImageClear) els.postImageClear.hidden = true;
+  }
+
+  function compressImage(file) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var iw = img.naturalWidth || img.width;
+          var ih = img.naturalHeight || img.height;
+          if (!iw || !ih) { URL.revokeObjectURL(url); reject(new Error('图片尺寸无效')); return; }
+          var scale = Math.min(1, IMG_EDGE / Math.max(iw, ih));
+          var w = Math.max(1, Math.round(iw * scale));
+          var hh = Math.max(1, Math.round(ih * scale));
+          var canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = hh;
+          var ctx = canvas.getContext('2d');
+          if (!ctx) { URL.revokeObjectURL(url); reject(new Error('当前浏览器不支持图片压缩')); return; }
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, hh);
+          ctx.drawImage(img, 0, 0, w, hh);
+          var q = 0.82;
+          var dataUrl = canvas.toDataURL('image/jpeg', q);
+          var guard = 0;
+          while (dataUrl.length > IMG_MAX_DATAURL && guard < 5) {
+            q = Math.max(0.45, q - 0.12);
+            dataUrl = canvas.toDataURL('image/jpeg', q);
+            guard += 1;
+          }
+          if (dataUrl.length > IMG_MAX_DATAURL) {
+            // 质量降到底仍过大：再按 0.75 比例缩小尺寸重绘一次
+            var w2 = Math.max(1, Math.round(w * 0.75));
+            var h2 = Math.max(1, Math.round(hh * 0.75));
+            canvas.width = w2;
+            canvas.height = h2;
+            var ctx2 = canvas.getContext('2d');
+            ctx2.fillStyle = '#ffffff';
+            ctx2.fillRect(0, 0, w2, h2);
+            ctx2.drawImage(img, 0, 0, w2, h2);
+            dataUrl = canvas.toDataURL('image/jpeg', 0.68);
+          }
+          URL.revokeObjectURL(url);
+          if (dataUrl.length > IMG_MAX_DATAURL) {
+            reject(new Error('图片压缩后仍超过 2 MB，请换一张'));
+            return;
+          }
+          resolve(dataUrl);
+        } catch (e) {
+          URL.revokeObjectURL(url);
+          reject(new Error('图片处理失败，请换一张'));
+        }
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(new Error('图片读取失败，请确认文件是有效的图片'));
+      };
+      img.src = url;
+    });
+  }
+
+  function onPostImageChange() {
+    var file = els.postImage && els.postImage.files && els.postImage.files[0];
+    if (!file) { clearPostImage(); return; }
+    var type = String(file.type || '').toLowerCase();
+    if (['image/jpeg', 'image/png', 'image/webp'].indexOf(type) < 0) {
+      clearPostImage();
+      setPostMsg('仅支持 JPG / PNG / WebP 图片');
+      return;
+    }
+    if (file.size > IMG_MAX_RAW) {
+      clearPostImage();
+      setPostMsg('图片原文件不能超过 10 MB');
+      return;
+    }
+    var token = ++postImageToken;
+    setPostMsg('');
+    els.postImageName.textContent = '正在压缩图片…';
+    if (els.postImageClear) els.postImageClear.hidden = true;
+    compressImage(file).then(function (dataUrl) {
+      if (token !== postImageToken) return;
+      postImageData = dataUrl;
+      var approxKb = Math.round(dataUrl.length * 0.75 / 1024);
+      els.postImageName.textContent = (file.name || '已选图片') + ' · 压缩后约 ' + approxKb + ' KB';
+      els.postPreviewImg.src = dataUrl;
+      els.postPreview.hidden = false;
+      els.postImageClear.hidden = false;
+    }).catch(function (err) {
+      if (token !== postImageToken) return;
+      clearPostImage();
+      setPostMsg((err && err.message) || '图片处理失败，请换一张');
+    });
+  }
+
+  function submitPost() {
+    if (postBusy) return;
+    var title = cleanStr(els.postTitle.value, POST_TITLE_MAX);
+    if (!title) { setPostMsg('先写个标题吧'); els.postTitle.focus(); return; }
+    if (feed.ready !== true) {
+      setPostMsg(feed.message || '数据尚未就绪，请稍后重试');
+      return;
+    }
+    var tag = els.postTag.value;
+    if (POST_TAGS.indexOf(tag) < 0) tag = POST_TAGS[POST_TAGS.length - 1];
+    var payload = { title: title, tag: tag };
+    if (postImageData) payload.image = postImageData;
+    postBusy = true;
+    els.postSubmit.disabled = true;
+    els.postSubmit.textContent = '发布中…';
+    setPostMsg('');
+    apiFetch('/api/buddy/posts', { method: 'POST', body: payload })
+      .then(function (j) {
+        var p = normalizePost(j.data || {});
+        posts.unshift(p);
+        els.postTitle.value = '';
+        clearPostImage();
+        renderPosts(p.id);
+        renderFeedBanners();
+        updateTabCounts();
+        setPostMsg('发布成功，已写入数据库', true);
+      })
+      .catch(function (err) {
+        setPostMsg((err && err.message) || '发布失败，请稍后重试');
+      })
+      .then(function () {
+        postBusy = false;
+        els.postSubmit.disabled = false;
+        els.postSubmit.textContent = '发布晒图';
+      });
   }
 
   /* ================= 树洞对讲机 ================= */
@@ -1221,55 +1697,111 @@
     var tag = h('span', 'bs-vent-tag', v.tag);
     tag.dataset.vtag = VENT_TAG_CLASS[v.tag] || 'daily';
     head.appendChild(tag);
-    head.appendChild(h('span', 'bs-vent-time bs-num', v.time));
+    if (v.mine) {
+      var del = h('button', 'bs-vent-del', '删除');
+      del.type = 'button';
+      del.dataset.ventDel = v.id;
+      del.title = '删除我的树洞';
+      del.setAttribute('aria-label', '删除我的树洞');
+      head.appendChild(del);
+    }
+    head.appendChild(h('span', 'bs-vent-time bs-num', fmtRelTime(v.createdAt) || '刚刚'));
     item.appendChild(head);
     item.appendChild(h('p', 'bs-vent-text', v.text));
     return item;
   }
 
   function renderVents(newId) {
+    if (!els.ventList) return;
     els.ventList.textContent = '';
     renderChips();
     var shown = radioFilter === '全部'
       ? vents
       : vents.filter(function (v) { return v.tag === radioFilter; });
-    shown.forEach(function (v) {
-      els.ventList.appendChild(buildVent(v, v.id === newId));
-    });
-    els.ventEmpty.hidden = shown.length > 0;
+    if (feed.ready === true) {
+      shown.forEach(function (v) {
+        els.ventList.appendChild(buildVent(v, v.id === newId));
+      });
+    }
+    els.ventEmpty.hidden = !(feed.ready === true && shown.length === 0);
     updateTabCounts();
   }
 
   function updateVentCount() {
+    if (!els.ventText || !els.ventCount) return;
     var len = els.ventText.value.length;
     els.ventCount.textContent = len + ' / ' + VENT_MAX;
     els.ventCount.classList.toggle('is-near', len >= VENT_MAX - 20);
   }
 
-  function showVentMsg(msg) {
-    els.ventMsg.textContent = msg;
+  function showVentMsg(msg, ok) {
+    els.ventMsg.textContent = msg || '';
     els.ventMsg.hidden = !msg;
+    els.ventMsg.classList.toggle('is-ok', !!ok);
   }
 
   function submitVent() {
+    if (ventBusy) return;
     var text = els.ventText.value.trim();
     if (!text) {
       showVentMsg('先写点什么再投递吧');
       els.ventText.focus();
       return;
     }
+    if (feed.ready !== true) {
+      showVentMsg(feed.message || '数据尚未就绪，请稍后重试');
+      return;
+    }
     var tag = els.ventTag.value;
     if (VENT_TAGS.indexOf(tag) < 0) tag = '日常';
-    var nick = els.ventNick.value.trim().slice(0, 12) || '匿名同学';
-    seq += 1;
-    var vent = { id: 'v-new-' + seq, name: nick, tag: tag, time: '刚刚', text: text };
-    vents.unshift(vent);
-    els.ventText.value = '';
-    els.ventNick.value = '';
+    var nick = els.ventNick.value.trim().slice(0, NICK_MAX);
+    ventBusy = true;
+    els.ventSubmit.disabled = true;
+    els.ventSubmit.textContent = '投递中…';
     showVentMsg('');
-    updateVentCount();
-    radioFilter = '全部';
-    renderVents(vent.id);
+    apiFetch('/api/buddy/vents', {
+      method: 'POST',
+      body: { text: text, tag: tag, nick: nick }
+    }).then(function (j) {
+      var vent = normalizeVent(j.data || {});
+      vents.unshift(vent);
+      els.ventText.value = '';
+      els.ventNick.value = '';
+      updateVentCount();
+      radioFilter = '全部';
+      renderVents(vent.id);
+      renderFeedBanners();
+      showVentMsg('已投递到树洞', true);
+    }).catch(function (err) {
+      showVentMsg((err && err.message) || '投递失败，请稍后重试');
+    }).then(function () {
+      ventBusy = false;
+      els.ventSubmit.disabled = false;
+      els.ventSubmit.textContent = '投递到树洞';
+    });
+  }
+
+  function deleteVent(ventId) {
+    if (pendingDelete['v:' + ventId]) return;
+    if (feed.ready !== true) {
+      showVentMsg(feed.message || '数据尚未就绪，请稍后重试');
+      return;
+    }
+    var ok = true;
+    try { ok = window.confirm('确定删除这条树洞内容吗？'); } catch (_) { ok = true; }
+    if (!ok) return;
+    pendingDelete['v:' + ventId] = true;
+    apiFetch('/api/buddy/vents/' + encodeURIComponent(ventId), { method: 'DELETE' })
+      .then(function () {
+        vents = vents.filter(function (v) { return v.id !== ventId; });
+        renderVents(null);
+        renderFeedBanners();
+        showVentMsg('已删除', true);
+      })
+      .catch(function (err) {
+        showVentMsg((err && err.message) || '删除失败，请稍后重试');
+      })
+      .then(function () { pendingDelete['v:' + ventId] = false; });
   }
 
   /* ================= Tab 与计数 ================= */
@@ -1285,6 +1817,7 @@
     host.querySelectorAll('[data-bs-panel]').forEach(function (panel) {
       panel.hidden = panel.dataset.bsPanel !== key;
     });
+    if (active && (key === 'gallery' || key === 'radio')) maybeRefreshFeed();
   }
 
   function updateTabCounts() {
@@ -1315,11 +1848,28 @@
       if (e.key === 'Enter') { e.preventDefault(); saveTask(); }
     });
 
-    els.postGrid.addEventListener('click', function (e) {
-      var btn = e.target.closest('.bs-like-btn');
-      if (btn) toggleLike(btn.dataset.post);
+    // 学习晒图：发布 / 选图 / 刷新
+    els.postForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      submitPost();
     });
+    els.postImage.addEventListener('change', onPostImageChange);
+    els.postImageClear.addEventListener('click', function () {
+      clearPostImage();
+      setPostMsg('');
+    });
+    els.postTitle.addEventListener('input', function () {
+      if (els.postMsg.textContent) setPostMsg('');
+    });
+    els.galleryRetry.addEventListener('click', function () { loadFeed(true); });
 
+    // 学习晒图：点赞 / 删除 / 评论
+    els.postGrid.addEventListener('click', function (e) {
+      var del = e.target.closest('.bs-post-del');
+      if (del) { deletePost(del.dataset.postDel); return; }
+      var like = e.target.closest('.bs-like-btn');
+      if (like) toggleLike(like.dataset.post);
+    });
     els.postGrid.addEventListener('submit', function (e) {
       var form = e.target.closest('.bs-comment-form');
       if (!form) return;
@@ -1327,18 +1877,22 @@
       addComment(form.dataset.post);
     });
 
+    // 树洞对讲机
+    els.radioRetry.addEventListener('click', function () { loadFeed(true); });
     els.ventChips.addEventListener('click', function (e) {
       var chip = e.target.closest('.bs-chip');
       if (!chip) return;
       radioFilter = chip.dataset.tag || '全部';
       renderVents(null);
     });
-
+    els.ventList.addEventListener('click', function (e) {
+      var del = e.target.closest('.bs-vent-del');
+      if (del) deleteVent(del.dataset.ventDel);
+    });
     els.ventText.addEventListener('input', function () {
       updateVentCount();
       if (!els.ventMsg.hidden) showVentMsg('');
     });
-
     els.ventForm.addEventListener('submit', function (e) {
       e.preventDefault();
       submitVent();
@@ -1361,14 +1915,18 @@
         place: r.place, minutes: r.minutes, task: r.task
       };
     });
-    posts = POST_PRESET.map(function (p) {
-      return {
-        id: p.id, tone: p.tone, tag: p.tag, mark: p.mark, title: p.title,
-        author: p.author, time: p.time, likes: p.likes, liked: false,
-        comments: p.comments.map(function (c) { return { who: c.who, text: c.text }; })
-      };
-    });
-    vents = VENT_PRESET.map(function (v) { return { id: v.id, name: v.name, tag: v.tag, time: v.time, text: v.text }; });
+    posts = [];
+    vents = [];
+    feed = {
+      loaded: false, loading: null, ready: null, code: '', message: '',
+      errText: '', seq: 0, lastAt: 0
+    };
+    feedPoll = null;
+    postImageData = null;
+    pendingLike = {};
+    pendingDelete = {};
+    postBusy = false;
+    ventBusy = false;
     radioFilter = '全部';
     focusId = null;
     memberRefs = {};
@@ -1392,7 +1950,24 @@
       rtBanner: host.querySelector('#bsRtBanner'),
       rtText: host.querySelector('#bsRtText'),
       rtRetry: host.querySelector('#bsRtRetry'),
+      galleryBanner: host.querySelector('#bsGalleryBanner'),
+      galleryBannerText: host.querySelector('#bsGalleryBannerText'),
+      galleryRetry: host.querySelector('#bsGalleryRetry'),
+      postForm: host.querySelector('#bsPostForm'),
+      postTitle: host.querySelector('#bsPostTitle'),
+      postTag: host.querySelector('#bsPostTag'),
+      postImage: host.querySelector('#bsPostImage'),
+      postImageName: host.querySelector('#bsPostImageName'),
+      postImageClear: host.querySelector('#bsPostImageClear'),
+      postPreview: host.querySelector('#bsPostPreview'),
+      postPreviewImg: host.querySelector('#bsPostPreviewImg'),
+      postMsg: host.querySelector('#bsPostMsg'),
+      postSubmit: host.querySelector('#bsPostSubmit'),
       postGrid: host.querySelector('#bsPostGrid'),
+      postEmpty: host.querySelector('#bsPostEmpty'),
+      radioBanner: host.querySelector('#bsRadioBanner'),
+      radioBannerText: host.querySelector('#bsRadioBannerText'),
+      radioRetry: host.querySelector('#bsRadioRetry'),
       ventChips: host.querySelector('#bsVentChips'),
       ventList: host.querySelector('#bsVentList'),
       ventEmpty: host.querySelector('#bsVentEmpty'),
@@ -1401,6 +1976,7 @@
       ventTag: host.querySelector('#bsVentTag'),
       ventNick: host.querySelector('#bsVentNick'),
       ventCount: host.querySelector('#bsVentCount'),
+      ventSubmit: host.querySelector('#bsVentSubmit'),
       ventMsg: host.querySelector('#bsVentMsg'),
       statOnline: host.querySelector('#bsStatOnline'),
       statFocus: host.querySelector('#bsStatFocus'),
@@ -1408,6 +1984,7 @@
     };
 
     renderRooms();
+    renderFeedBanners();
     renderPosts();
     renderVents(null);
     renderStats();
@@ -1435,11 +2012,14 @@
     renderStats();
     renderRtBanner();
     loadConfig(false).then(function () { if (active) renderRtBanner(); });
+    loadFeed(false);
+    startFeedPoll();
   }
 
-  // 离开伴学空间视图（组件卸载）：退出房间并清理频道与计时器
+  // 离开伴学空间视图（组件卸载）：退出房间并清理频道、计时器与轮询
   function close() {
     active = false;
+    stopFeedPoll();
     if (!mounted) return;
     if (focusId || rt.channel) exitRoom();
   }

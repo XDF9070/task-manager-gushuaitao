@@ -1,5 +1,5 @@
 /* ============================================================
-   伴学空间界面验收（本地替身 + Realtime 替身 + headless Chrome）
+   伴学空间界面验收（后端本地启动 + Supabase 替身 + Realtime 替身 + headless Chrome）
    ------------------------------------------------------------
    覆盖：
      · 侧边栏「伴学空间（Demo）」入口与单页三合一视图
@@ -7,10 +7,11 @@
        真实在线人数 onlineUsers.length、1 秒定时器 HH:MM:SS 同桌计时
      · 多成员加入/离开、任务更新重 track、退出/离开视图时 untrack + removeChannel
      · 降级兜底：未配置公共密钥、未登录、连接失败/重连失败后本地单人计时
-     · 学习晒图：本地点赞 +1 / 取消、评论本地追加（无 XSS）
-     · 树洞对讲机：标签筛选、空内容拦截、本地投递吐槽（无 XSS）
+     · 学习晒图：真实读取 / 点赞切换 / 评论 / 发布（含图片上传）/ 删除，写入 mock Supabase（无 XSS）
+     · 树洞对讲机：真实读取、标签筛选、空内容拦截、投递（默认匿名）与删除（无 XSS）
      · 顶部 Tab/按钮 nowrap + flex-shrink:0、数字 tabular-nums、多宽度无横向溢出
-     · 刷新后仍停留在伴学空间且演示数据恢复初始态；原有视图仍可正常切换
+     · 刷新后仍停留在伴学空间且晒图/树洞数据来自持久化；原有视图仍可正常切换
+     · 未执行 migration-v11 时展示迁移提示与空态，不展示假数据
    截图保存到 output/buddy/
    运行：node scripts/test-buddy-space-ui.js
    ============================================================ */
@@ -237,6 +238,11 @@ function putJSON(p) {
     q.on('error', rej); q.end();
   });
 }
+async function mockDump() {
+  const r = await fetch(MOCK + '/__dump');
+  return r.json();
+}
+
 async function waitReady(url, tries = 80) {
   for (let i = 0; i < tries; i++) {
     try { const r = await fetch(url); if (r.status < 500) return true; } catch (_) {}
@@ -349,7 +355,10 @@ async function main() {
       if (!window.__fetchSpied) {
         const of = window.fetch;
         window.fetch = function () {
-          try { window.__fetchUrls.push(String(arguments[0])); } catch (e) {}
+          try {
+            const m = arguments[1] && arguments[1].method ? String(arguments[1].method) : 'GET';
+            window.__fetchUrls.push(m + ' ' + String(arguments[0]));
+          } catch (e) {}
           return of.apply(this, arguments);
         };
         window.__fetchSpied = true;
@@ -366,7 +375,7 @@ async function main() {
       btn.click();
       return { text: btn.textContent.trim(), cls: btn.className, groupTitle, realSdk: window.__realSupabaseGlobal };
     })()`);
-    check('侧边栏存在「伴学空间（Demo）」入口', !!entry && entry.text === '伴学空间（Demo）', entry);
+    check('侧边栏存在「伴学空间」入口', !!entry && entry.text === '伴学空间', entry);
     check('入口位于「学习陪伴」分组下', !!entry && entry.groupTitle === '学习陪伴', entry);
     check('页面已加载本地 supabase-js UMD（window.supabase.createClient 可用）', !!entry && entry.realSdk === true, entry);
     await sleep(500);
@@ -389,9 +398,9 @@ async function main() {
     check('点击后展示伴学空间视图且其他视图全部隐藏',
       opened.hidden === false && opened.othersVisible.length === 0, opened);
     check('侧边栏高亮切到伴学空间', opened.navActive.length === 1 && opened.navActive[0] === 'buddy', opened.navActive);
-    check('页面标题为「伴学空间（Demo）」', opened.pageTitle === '伴学空间（Demo）' && opened.docTitle.indexOf('伴学空间') === 0, opened.pageTitle);
-    check('角标注明「演示数据 / V4 规划接入 Storage 与 RLS」',
-      opened.badge === '演示数据 / V4 规划接入 Storage 与 RLS', opened.badge);
+    check('页面标题为「伴学空间」', opened.pageTitle === '伴学空间' && opened.docTitle.indexOf('伴学空间') === 0, opened.pageTitle);
+    check('角标注明「真实数据 · Supabase Realtime / Storage / RLS」',
+      opened.badge === '真实数据 · Supabase Realtime / Storage / RLS', opened.badge);
     check('顶部三个小 Tab：云自习室 / 学习晒图 / 树洞对讲机',
       opened.tabs.length === 3 && opened.tabs[0].startsWith('room:云自习室') && opened.tabs[1].startsWith('gallery:学习晒图') && opened.tabs[2].startsWith('radio:树洞对讲机'), opened.tabs);
     check('默认停在云自习室 Tab', opened.activeTab === 'room', opened.activeTab);
@@ -446,8 +455,12 @@ async function main() {
       lobby.statOnline === '—' && lobby.statFocus === '未开始' && lobby.statDone === '—',
       { online: lobby.statOnline, focus: lobby.statFocus, done: lobby.statDone });
     check('大厅显示、房间内页隐藏', lobby.lobbyHidden === false && lobby.roomHidden === true, lobby);
-    check('仅发起 1 次 /api/realtime/config 请求',
-      lobby.fetchUrls.length === 1 && lobby.fetchUrls[0].indexOf('/api/realtime/config') >= 0, lobby.fetchUrls);
+    const lobbyCfg = lobby.fetchUrls.filter(u => u.indexOf('/api/realtime/config') >= 0);
+    const lobbyFeed = lobby.fetchUrls.filter(u => u.indexOf('/api/buddy/feed') >= 0);
+    check('打开伴学空间：仅 1 次 /api/realtime/config + 1 次只读 /api/buddy/feed，无写请求',
+      lobbyCfg.length === 1 && lobbyCfg[0].indexOf('GET ') === 0 &&
+      lobbyFeed.length === 1 && lobbyFeed[0].indexOf('GET ') === 0 &&
+      lobby.fetchUrls.every(u => u.indexOf('GET ') === 0), lobby.fetchUrls);
     await shot('01-room-lobby-1366.png');
 
     // ============================================================
@@ -684,8 +697,11 @@ async function main() {
 
     // 冻结一次网络检查（此时只做过配置读取）
     const fetchUrls = await evaluate(`window.__fetchUrls.slice()`);
-    check('云自习室全流程只发起 1 次 /api/realtime/config，无任何写库请求',
-      fetchUrls.length === 1 && fetchUrls[0].indexOf('/api/realtime/config') >= 0, fetchUrls);
+    const roomCfg = fetchUrls.filter(u => u.indexOf('/api/realtime/config') >= 0);
+    check('云自习室全流程只发起 1 次 /api/realtime/config，其余仅为只读 feed 请求，无任何写库请求',
+      roomCfg.length === 1 && roomCfg[0].indexOf('GET ') === 0 &&
+      fetchUrls.every(u => u.indexOf('GET ') === 0) &&
+      fetchUrls.every(u => u.indexOf('/api/realtime/config') >= 0 || u.indexOf('/api/buddy/feed') >= 0), fetchUrls);
 
     // ============================================================
     // [E] 切 Tab 保持在线；离开视图（组件卸载）时清理频道
@@ -999,57 +1015,90 @@ async function main() {
     await sleep(150);
 
     // ============================================================
-    // [G] 学习晒图 & 树洞对讲机（本地演示，逻辑保持不变）
+    // [G] 学习晒图：真实读取 / 点赞 / 评论 / 发布（含图片）/ 删除
     // ============================================================
-    console.log('\n[G] 学习晒图：本地点赞 +1 与本地评论');
+    console.log('\n[G] 学习晒图：真实读取 / 点赞 / 评论 / 发布（含图片）/ 删除');
+    const P1_ID = '88888888-8888-4888-8888-888888888881';
+    const P2_ID = '88888888-8888-4888-8888-888888888882';
+    const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    await evaluate(`window.__origConfirm = window.confirm; window.confirm = function () { return true; }; true`);
     await evaluate(`document.querySelector('[data-bs-tab="gallery"]').click()`);
-    await sleep(350);
+    await sleep(450);
     const gallery = await evaluate(`(() => {
       const roomPanel = document.querySelector('[data-bs-panel="room"]');
       const panel = document.querySelector('[data-bs-panel="gallery"]');
+      const cards = [...panel.querySelectorAll('.bs-post')];
+      const first = cards[0];
       return {
         roomHidden: roomPanel.hidden,
         galleryHidden: panel.hidden,
-        posts: panel.querySelectorAll('.bs-post').length,
+        posts: cards.length,
         covers: panel.querySelectorAll('.bs-cover').length,
-        firstTitle: panel.querySelector('.bs-post-title').textContent.trim(),
-        firstLike: panel.querySelector('.bs-like-btn .bs-num').textContent.trim(),
-        firstComments: panel.querySelector('.bs-post .bs-comments').querySelectorAll('.bs-comment').length
+        firstTitle: first ? first.querySelector('.bs-post-title').textContent.trim() : '',
+        firstAuthor: first ? first.querySelector('.bs-author-name').textContent.trim() : '',
+        firstTag: first ? first.querySelector('.bs-cover-tag').textContent.trim() : '',
+        firstLike: first ? first.querySelector('.bs-like-btn .bs-num').textContent.trim() : '',
+        firstLiked: first ? first.querySelector('.bs-like-btn').classList.contains('is-liked') : false,
+        firstComments: first ? first.querySelectorAll('.bs-comment').length : 0,
+        firstMine: first ? !!first.querySelector('.bs-post-del') : false,
+        otherMine: cards.slice(1).map(c => !!c.querySelector('.bs-post-del')),
+        bannerState: document.getElementById('bsGalleryBanner').dataset.state,
+        bannerText: document.getElementById('bsGalleryBannerText').textContent.trim(),
+        tabCount: document.querySelector('[data-bs-count="gallery"]').textContent.trim(),
+        composeVisible: !!panel.querySelector('#bsPostForm'),
+        radioTabCount: document.querySelector('[data-bs-count="radio"]').textContent.trim()
       };
     })()`);
-    check('切到学习晒图 Tab 只显示该面板', gallery.roomHidden === true && gallery.galleryHidden === false, gallery);
-    check('渲染 4 张预设晒图卡片（含 CSS 封面、标题、点赞与评论）',
-      gallery.posts === 4 && gallery.covers === 4 && gallery.firstTitle.length > 0 && gallery.firstLike === '18' && gallery.firstComments === 2, gallery);
+    check('切到学习晒图 Tab 只显示该面板，并提供真实发布表单', gallery.roomHidden === true && gallery.galleryHidden === false && gallery.composeVisible === true, gallery);
+    check('从 Supabase 读取 2 条种子晒图（标题/作者/标签/点赞/评论/仅本人可删）',
+      gallery.posts === 2 && gallery.covers === 2 &&
+      gallery.firstTitle === '高数第三章错题本整理完毕，终于把级数捋顺了' &&
+      gallery.firstAuthor === '张三' && gallery.firstTag === '#高等数学' &&
+      gallery.firstLike === '2' && gallery.firstLiked === true && gallery.firstComments === 2 &&
+      gallery.firstMine === false && gallery.otherMine.join(',') === 'false', gallery);
+    check('晒图横幅显示已同步与真实条数，Tab 计数同步（晒图 2 / 树洞 3）',
+      gallery.bannerState === 'ok' && gallery.bannerText.indexOf('晒图已同步') >= 0 &&
+      gallery.bannerText.indexOf('共 2 条') >= 0 && gallery.tabCount === '2' && gallery.radioTabCount === '3', gallery);
     await shot('03-gallery-1366.png');
 
-    const like = await evaluate(`(() => {
-      const card = document.querySelector('.bs-post[data-post="p1"]');
+    const like = await evaluate(`(async () => {
+      const card = document.querySelector('.bs-post[data-post="${P1_ID}"]');
       const btn = card.querySelector('.bs-like-btn');
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (fn) => { for (let i = 0; i < 50; i++) { if (fn()) return true; await wait(60); } return false; };
+      const snap = () => ({ n: btn.querySelector('.bs-num').textContent.trim(), liked: btn.classList.contains('is-liked'), pressed: btn.getAttribute('aria-pressed'), disabled: btn.disabled });
       btn.click();
-      const after1 = { n: btn.querySelector('.bs-num').textContent.trim(), liked: btn.classList.contains('is-liked'), pressed: btn.getAttribute('aria-pressed') };
+      const offOk = await until(() => !btn.disabled && btn.querySelector('.bs-num').textContent.trim() === '1' && !btn.classList.contains('is-liked'));
+      const after1 = snap();
       btn.click();
-      const after2 = { n: btn.querySelector('.bs-num').textContent.trim(), liked: btn.classList.contains('is-liked'), pressed: btn.getAttribute('aria-pressed') };
-      btn.click();
-      const after3 = { n: btn.querySelector('.bs-num').textContent.trim(), liked: btn.classList.contains('is-liked') };
-      return { after1, after2, after3 };
+      const onOk = await until(() => !btn.disabled && btn.querySelector('.bs-num').textContent.trim() === '2' && btn.classList.contains('is-liked'));
+      const after2 = snap();
+      return { offOk, onOk, after1, after2 };
     })()`);
-    check('点赞本地 +1（18 → 19）并标记已赞',
-      like.after1.n === '19' && like.after1.liked === true && like.after1.pressed === 'true', like);
-    check('再次点击取消点赞回到 18，再点回到 19',
-      like.after2.n === '18' && like.after2.liked === false && like.after3.n === '19' && like.after3.liked === true, like);
+    check('取消点赞写入数据库：2 → 1，移除已赞样式与 aria-pressed',
+      like.offOk === true && like.after1.n === '1' && like.after1.liked === false && like.after1.pressed === 'false', like);
+    check('再次点赞写回数据库：1 → 2，恢复已赞样式',
+      like.onOk === true && like.after2.n === '2' && like.after2.liked === true && like.after2.pressed === 'true', like);
+    const afterLikeDump = await mockDump();
+    const p1Likes = afterLikeDump.db.buddy_post_likes.filter((l) => l.post_id === P1_ID);
+    check('点赞结果真实持久化（post1 点赞表 2 行，管理员 + 李四，无重复）',
+      p1Likes.length === 2 && new Set(p1Likes.map((l) => l.user_id)).size === 2 &&
+      p1Likes.some((l) => l.user_id === afterLikeDump.users.admin), p1Likes);
 
     const comment = await evaluate(`(async () => {
-      const card = document.querySelector('.bs-post[data-post="p1"]');
+      const card = document.querySelector('.bs-post[data-post="${P1_ID}"]');
       const form = card.querySelector('.bs-comment-form');
       const input = form.querySelector('.bs-input');
       const countEl = card.querySelector('.bs-comments-count');
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (fn) => { for (let i = 0; i < 50; i++) { if (fn()) return true; await wait(60); } return false; };
       input.value = '   ';
       form.querySelector('button[type="submit"]').click();
-      await new Promise(r => setTimeout(r, 80));
+      await wait(100);
       const afterEmpty = card.querySelectorAll('.bs-comment').length;
       input.value = '测试评论：加油，一起上岸！';
       form.querySelector('button[type="submit"]').click();
-      await new Promise(r => setTimeout(r, 120));
+      await until(() => card.querySelectorAll('.bs-comment').length === 3 && !form.querySelector('button[type="submit"]').disabled);
       const items = [...card.querySelectorAll('.bs-comment')];
       const last = items[items.length - 1];
       return {
@@ -1058,21 +1107,27 @@ async function main() {
         countLabel: countEl.textContent.trim(),
         lastWho: last.querySelector('b').textContent.trim(),
         lastText: last.textContent.trim(),
-        inputValue: input.value
+        lastChildren: last.children.length,
+        inputValue: input.value,
+        lastIsNew: last.classList.contains('is-new')
       };
     })()`);
-    check('空评论不会追加', comment.afterEmpty === 2, comment);
-    check('评论本地追加成功并更新评论数（2 → 3）',
-      comment.count === 3 && comment.countLabel === '评论 3' && comment.lastWho === '我' && comment.lastText.indexOf('测试评论：加油，一起上岸！') >= 0 && comment.lastText.indexOf('我') === 0 && comment.inputValue === '', comment);
-
+    check('空评论不会提交', comment.afterEmpty === 2, comment);
+    check('评论真实写入并追加到列表（2 → 3），显示「我」并清空输入框',
+      comment.count === 3 && comment.countLabel === '评论 3' && comment.lastWho === '我' &&
+      comment.lastText.indexOf('测试评论：加油，一起上岸！') >= 0 && comment.lastChildren === 1 &&
+      comment.inputValue === '' && comment.lastIsNew === true && comment.lastChildren === 1, comment);
+    await sleep(900);
     const commentXss = await evaluate(`(async () => {
-      const card = document.querySelector('.bs-post[data-post="p2"]');
+      const card = document.querySelector('.bs-post[data-post="${P2_ID}"]');
       const form = card.querySelector('.bs-comment-form');
       const input = form.querySelector('.bs-input');
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (fn) => { for (let i = 0; i < 50; i++) { if (fn()) return true; await wait(60); } return false; };
       window.__xss = undefined;
       input.value = '<img src=x onerror="window.__xss=1">';
       form.querySelector('button[type="submit"]').click();
-      await new Promise(r => setTimeout(r, 120));
+      await until(() => card.querySelectorAll('.bs-comment').length === 1 && !form.querySelector('button[type="submit"]').disabled);
       const items = [...card.querySelectorAll('.bs-comment')];
       const last = items[items.length - 1];
       return {
@@ -1083,41 +1138,192 @@ async function main() {
       };
     })()`);
     check('评论按纯文本渲染，不解析 HTML（无 XSS）',
-      commentXss.count === 2 && commentXss.children === 1 && commentXss.text.indexOf('<img src=x') >= 0 && commentXss.xss === 'none', commentXss);
+      commentXss.count === 1 && commentXss.children === 1 && commentXss.text.indexOf('<img src=x') >= 0 && commentXss.xss === 'none', commentXss);
+    const afterCommentDump = await mockDump();
+    check('评论持久化：post1 评论 3 条，post2 评论含 XSS 文本原样保存',
+      afterCommentDump.db.buddy_post_comments.filter((c) => c.post_id === P1_ID).length === 3 &&
+      afterCommentDump.db.buddy_post_comments.some((c) => c.post_id === P2_ID && c.content.indexOf('<img src=x') >= 0),
+      afterCommentDump.db.buddy_post_comments.length);
 
-    console.log('\n[H] 树洞对讲机：标签筛选与本地投递');
-    await evaluate(`document.querySelector('[data-bs-tab="radio"]').click()`);
-    await sleep(350);
-    const radio = await evaluate(`(() => {
-      const panel = document.querySelector('[data-bs-panel="radio"]');
+    const published = await evaluate(`(async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (fn) => { for (let i = 0; i < 70; i++) { if (fn()) return true; await wait(80); } return false; };
+      document.getElementById('bsPostTitle').value = '搞定数据结构实验报告';
+      document.getElementById('bsPostTitle').dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('bsPostTag').value = '数据结构';
+      document.getElementById('bsPostForm').querySelector('button[type="submit"]').click();
+      const ok = await until(() => document.querySelectorAll('#bsPostGrid .bs-post').length === 3 && !document.getElementById('bsPostSubmit').disabled);
+      const cards = [...document.querySelectorAll('#bsPostGrid .bs-post')];
+      const first = cards[0];
       return {
-        hidden: panel.hidden,
-        vents: panel.querySelectorAll('.bs-vent').length,
-        chips: [...panel.querySelectorAll('.bs-chip')].map(c => c.textContent.replace(/\\s+/g, ' ').trim()),
-        activeChip: panel.querySelector('.bs-chip.is-active') ? panel.querySelector('.bs-chip.is-active').dataset.tag : '',
-        firstText: panel.querySelector('.bs-vent-text').textContent.trim()
+        ok,
+        count: cards.length,
+        firstId: first ? first.dataset.post : '',
+        isNew: first ? first.classList.contains('is-new') : false,
+        firstTitle: first ? first.querySelector('.bs-post-title').textContent.trim() : '',
+        firstAuthor: first ? first.querySelector('.bs-author-name').textContent.trim() : '',
+        firstTag: first ? first.querySelector('.bs-cover-tag').textContent.trim() : '',
+        firstCoverClass: first ? first.querySelector('.bs-cover').className : '',
+        firstMine: first ? !!first.querySelector('.bs-post-del') : false,
+        otherMine: cards.slice(1).map(c => !!c.querySelector('.bs-post-del')),
+        titleValue: document.getElementById('bsPostTitle').value,
+        msg: document.getElementById('bsPostMsg').textContent.trim(),
+        tabCount: document.querySelector('[data-bs-count="gallery"]').textContent.trim(),
+        bannerText: document.getElementById('bsGalleryBannerText').textContent.trim()
       };
     })()`);
-    check('切到树洞对讲机 Tab，渲染 6 条预设短句',
-      radio.hidden === false && radio.vents === 6 && radio.firstText.length > 0, radio);
-    check('筛选标签为 全部 / 焦虑 / 求助 / 打气 / 日常 且带计数',
-      radio.chips.length === 5 && radio.chips[0] === '全部6' && radio.chips[1] === '焦虑2' && radio.chips[2] === '求助1' && radio.chips[3] === '打气2' && radio.chips[4] === '日常1' && radio.activeChip === '全部',
-      radio.chips);
+    check('填写标题/标签点击发布：新晒图置顶、显示作者与渐变封面、清空表单',
+      published.ok === true && published.count === 3 && published.isNew === true &&
+      published.firstTitle === '搞定数据结构实验报告' && published.firstAuthor === '顾帅涛' &&
+      published.firstTag === '#数据结构' && published.firstCoverClass.indexOf('bs-cover--code') >= 0 &&
+      published.firstMine === true && published.otherMine.join(',') === 'false,false' &&
+      published.titleValue === '' && published.msg.indexOf('发布成功') >= 0 &&
+      published.tabCount === '3' && published.bannerText.indexOf('共 3 条') >= 0, published);
+    const afterPublishDump = await mockDump();
+    const newPostRow = afterPublishDump.db.buddy_posts.find((p) => p.title === '搞定数据结构实验报告');
+    check('新晒图真实写入 buddy_posts（作者=当前登录用户，无图 image_path 为空）',
+      !!newPostRow && newPostRow.author_id === afterPublishDump.users.admin &&
+      newPostRow.author_name === '顾帅涛' && newPostRow.tag === '数据结构' && newPostRow.image_path === null, newPostRow);
+
+    await sleep(3100);
+    const postXss = await evaluate(`(async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (fn) => { for (let i = 0; i < 70; i++) { if (fn()) return true; await wait(80); } return false; };
+      window.__xssPost = undefined;
+      document.getElementById('bsPostTitle').value = '<b>粗体标题</b><img src=x onerror="window.__xssPost=1">';
+      document.getElementById('bsPostTag').value = '日常记录';
+      document.getElementById('bsPostForm').querySelector('button[type="submit"]').click();
+      const ok = await until(() => document.querySelectorAll('#bsPostGrid .bs-post').length === 4 && !document.getElementById('bsPostSubmit').disabled);
+      const first = document.querySelector('#bsPostGrid .bs-post');
+      const title = first.querySelector('.bs-post-title');
+      return {
+        ok,
+        count: document.querySelectorAll('#bsPostGrid .bs-post').length,
+        titleChildren: title.children.length,
+        titleText: title.textContent,
+        xss: window.__xssPost === undefined ? 'none' : String(window.__xssPost),
+        imgCount: document.querySelectorAll('#bsPostGrid img').length
+      };
+    })()`);
+    check('晒图标题按纯文本渲染，不解析 HTML（无 XSS）',
+      postXss.ok === true && postXss.count === 4 && postXss.titleChildren === 0 &&
+      postXss.titleText.indexOf('<b>粗体标题</b>') >= 0 && postXss.xss === 'none' && postXss.imgCount === 0, postXss);
+
+    await sleep(3100);
+    const imgPost = await evaluate(`(async () => {
+      const r = await fetch('/api/buddy/posts', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '带图晒图：今天的自习桌', tag: '自习打卡', image: 'data:image/png;base64,${PNG_B64}' })
+      });
+      const j = await r.json();
+      return { status: r.status, success: j.success, id: j.data ? j.data.id : '', image: j.data ? j.data.image : '', tag: j.data ? j.data.tag : '' };
+    })()`);
+    check('发布带图晒图成功：返回签名图片地址且不泄露内部路径',
+      imgPost.status === 201 && imgPost.success === true && !!imgPost.id &&
+      imgPost.tag === '自习打卡' && typeof imgPost.image === 'string' && imgPost.image.indexOf('/object/sign/buddy/') >= 0, imgPost);
+    await evaluate(`document.getElementById('bsGalleryRetry').click()`);
+    await sleep(500);
+    const imgCard = await evaluate(`(() => {
+      const card = document.querySelector('#bsPostGrid .bs-post[data-post="${imgPost.id}"]');
+      if (!card) return { found: false };
+      const img = card.querySelector('.bs-cover--img img');
+      return {
+        found: true,
+        isFirst: document.querySelector('#bsPostGrid .bs-post') === card,
+        hasImg: !!img,
+        src: img ? img.getAttribute('src') : '',
+        alt: img ? img.getAttribute('alt') : '',
+        tag: card.querySelector('.bs-cover-tag').textContent.trim(),
+        mine: !!card.querySelector('.bs-post-del'),
+        posts: document.querySelectorAll('#bsPostGrid .bs-post').length,
+        bannerText: document.getElementById('bsGalleryBannerText').textContent.trim()
+      };
+    })()`);
+    check('刷新列表后带图晒图置顶，封面使用真实图片（私有桶签名 URL）',
+      imgCard.found === true && imgCard.isFirst === true && imgCard.hasImg === true &&
+      imgCard.src.indexOf('/object/sign/buddy/') >= 0 && imgCard.alt === '带图晒图：今天的自习桌' &&
+      imgCard.tag === '#自习打卡' && imgCard.mine === true && imgCard.posts === 5 &&
+      imgCard.bannerText.indexOf('共 5 条') >= 0, imgCard);
+    const imgDump = await mockDump();
+    const savedImgRow = imgDump.db.buddy_posts.find((p) => p.id === imgPost.id);
+    check('带图晒图已入库且图片对象存于私有桶 buddy',
+      !!savedImgRow && !!savedImgRow.image_path && /^[^/]+\/p-.*\.png$/.test(savedImgRow.image_path) &&
+      imgDump.storageKeys.some((k) => k === 'buddy/' + savedImgRow.image_path), { row: savedImgRow, keys: imgDump.storageKeys });
+
+    const delPost = await evaluate(`(async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (fn) => { for (let i = 0; i < 60; i++) { if (fn()) return true; await wait(60); } return false; };
+      const card = document.querySelector('#bsPostGrid .bs-post[data-post="${imgPost.id}"]');
+      card.querySelector('.bs-post-del').click();
+      const ok = await until(() => document.querySelectorAll('#bsPostGrid .bs-post').length === 4);
+      return {
+        ok,
+        posts: document.querySelectorAll('#bsPostGrid .bs-post').length,
+        hasCard: !!document.querySelector('#bsPostGrid .bs-post[data-post="${imgPost.id}"]'),
+        msg: document.getElementById('bsPostMsg').textContent.trim()
+      };
+    })()`);
+    const delDump = await mockDump();
+    check('点击删除自己的晒图：卡片移除、数据库与 Storage 对象一并清理',
+      delPost.ok === true && delPost.posts === 4 && delPost.hasCard === false && delPost.msg.indexOf('已删除') >= 0 &&
+      !delDump.db.buddy_posts.some((p) => p.id === imgPost.id) &&
+      !delDump.storageKeys.some((k) => k === 'buddy/' + savedImgRow.image_path), { delPost, posts: delDump.db.buddy_posts.length });
+
+    // ============================================================
+    // [H] 树洞对讲机：真实读取 / 标签筛选 / 投递 / 删除
+    // ============================================================
+    console.log('\n[H] 树洞对讲机：真实读取 / 标签筛选 / 投递 / 删除');
+    await evaluate(`document.querySelector('[data-bs-tab="radio"]').click()`);
+    await sleep(400);
+    const radio = await evaluate(`(() => {
+      const panel = document.querySelector('[data-bs-panel="radio"]');
+      const items = [...panel.querySelectorAll('.bs-vent')];
+      const first = items[0];
+      return {
+        hidden: panel.hidden,
+        vents: items.length,
+        chips: [...panel.querySelectorAll('.bs-chip')].map(c => c.textContent.replace(/\\s+/g, ' ').trim()),
+        activeChip: panel.querySelector('.bs-chip.is-active') ? panel.querySelector('.bs-chip.is-active').dataset.tag : '',
+        firstText: first ? first.querySelector('.bs-vent-text').textContent.trim() : '',
+        firstDel: first ? !!first.querySelector('.bs-vent-del') : false,
+        delCount: panel.querySelectorAll('.bs-vent-del').length,
+        bannerState: document.getElementById('bsRadioBanner').dataset.state,
+        bannerText: document.getElementById('bsRadioBannerText').textContent.trim(),
+        tabCount: document.querySelector('[data-bs-count="radio"]').textContent.trim()
+      };
+    })()`);
+    check('切到树洞对讲机 Tab：从 Supabase 读取 3 条种子树洞，仅本人的内容有删除按钮',
+      radio.hidden === false && radio.vents === 3 && radio.firstText.indexOf('课程设计开题') >= 0 &&
+      radio.firstDel === false && radio.delCount === 1 && radio.tabCount === '3', radio);
+    check('标签筛选为 全部/焦虑/求助/打气/日常 且计数来自真实数据（3/1/0/1/1）',
+      radio.chips.length === 5 && radio.chips[0] === '全部3' && radio.chips[1] === '焦虑1' &&
+      radio.chips[2] === '求助0' && radio.chips[3] === '打气1' && radio.chips[4] === '日常1' &&
+      radio.activeChip === '全部', radio.chips);
+    check('树洞横幅显示已同步与真实条数',
+      radio.bannerState === 'ok' && radio.bannerText.indexOf('树洞已同步') >= 0 &&
+      radio.bannerText.indexOf('共 3 条') >= 0, radio.bannerText);
     await shot('04-radio-1366.png');
 
     const filtered = await evaluate(`(() => {
       const chip = [...document.querySelectorAll('.bs-chip')].find(c => c.dataset.tag === '焦虑');
       chip.click();
       const items = [...document.querySelectorAll('#bsVentList .bs-vent')];
-      return {
+      const out = {
         n: items.length,
         tags: items.map(i => i.querySelector('.bs-vent-tag').textContent.trim()),
         active: document.querySelector('.bs-chip.is-active').dataset.tag,
-        emptyHidden: document.getElementById('bsVentEmpty').hidden
+        emptyHidden: document.getElementById('bsVentEmpty').hidden,
+        hasDel: items.some(i => !!i.querySelector('.bs-vent-del'))
       };
+      [...document.querySelectorAll('.bs-chip')].find(c => c.dataset.tag === '求助').click();
+      out.emptyShownForNone = document.getElementById('bsVentEmpty').hidden === false && document.querySelectorAll('#bsVentList .bs-vent').length === 0;
+      [...document.querySelectorAll('.bs-chip')].find(c => c.dataset.tag === '全部').click();
+      return out;
     })()`);
-    check('点击「焦虑」筛选后只剩 2 条且标签全部匹配',
-      filtered.n === 2 && filtered.tags.every(t => t === '焦虑') && filtered.active === '焦虑' && filtered.emptyHidden === true, filtered);
+    check('点击「焦虑」筛选只剩 1 条且匹配；无内容标签显示空态；他人内容无删除按钮',
+      filtered.n === 1 && filtered.tags.every(t => t === '焦虑') && filtered.active === '焦虑' &&
+      filtered.emptyHidden === true && filtered.hasDel === false && filtered.emptyShownForNone === true, filtered);
 
     const emptySubmit = await evaluate(`(async () => {
       const form = document.getElementById('bsVentForm');
@@ -1130,20 +1336,26 @@ async function main() {
         vents: document.querySelectorAll('#bsVentList .bs-vent').length
       };
     })()`);
-    check('空内容投递被拦截并提示',
-      emptySubmit.msgHidden === false && /先写点什么/.test(emptySubmit.msg) && emptySubmit.vents === 2, emptySubmit);
+    check('空内容投递被拦截并提示', emptySubmit.msgHidden === false && /先写点什么/.test(emptySubmit.msg) && emptySubmit.vents === 3, emptySubmit);
 
     const added = await evaluate(`(async () => {
-      document.getElementById('bsVentText').value = '今天高数作业终于写完了，来树洞打个卡！';
-      document.getElementById('bsVentText').dispatchEvent(new Event('input', { bubbles: true }));
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (fn) => { for (let i = 0; i < 60; i++) { if (fn()) return true; await wait(60); } return false; };
+      const textEl = document.getElementById('bsVentText');
+      textEl.value = '今天高数作业终于写完了，来树洞打个卡！';
+      textEl.dispatchEvent(new Event('input', { bubbles: true }));
       document.getElementById('bsVentTag').value = '打气';
       document.getElementById('bsVentNick').value = '帅涛';
       const countBefore = document.getElementById('bsVentCount').textContent.trim();
       document.getElementById('bsVentForm').querySelector('button[type="submit"]').click();
-      await new Promise(r => setTimeout(r, 150));
+      const ok = await until(() => {
+        const first = document.querySelector('#bsVentList .bs-vent');
+        return first && first.querySelector('.bs-vent-text') && first.querySelector('.bs-vent-text').textContent.trim() === '今天高数作业终于写完了，来树洞打个卡！' && !document.getElementById('bsVentSubmit').disabled;
+      });
       const items = [...document.querySelectorAll('#bsVentList .bs-vent')];
       const first = items[0];
       return {
+        ok,
         countBefore,
         n: items.length,
         active: document.querySelector('.bs-chip.is-active').dataset.tag,
@@ -1153,29 +1365,45 @@ async function main() {
         firstTag: first.querySelector('.bs-vent-tag').textContent.trim(),
         firstTime: first.querySelector('.bs-vent-time').textContent.trim(),
         firstText: first.querySelector('.bs-vent-text').textContent.trim(),
+        firstMine: !!first.querySelector('.bs-vent-del'),
         textValue: document.getElementById('bsVentText').value,
         nickValue: document.getElementById('bsVentNick').value,
-        msgHidden: document.getElementById('bsVentMsg').hidden
+        msgHidden: document.getElementById('bsVentMsg').hidden,
+        msg: document.getElementById('bsVentMsg').textContent.trim(),
+        tabCount: document.querySelector('[data-bs-count="radio"]').textContent.trim(),
+        bannerText: document.getElementById('bsRadioBannerText').textContent.trim()
       };
     })()`);
-    check('投递后自动回到「全部」并把新吐槽置顶（6 → 7）',
-      added.n === 7 && added.active === '全部' && added.firstNew === true && added.firstName === '帅涛' && added.firstTag === '打气' && added.firstTime === '刚刚' && added.firstText === '今天高数作业终于写完了，来树洞打个卡！' && added.textValue === '' && added.nickValue === '' && added.msgHidden === true,
-      added);
-    check('标签计数与 Tab 计数同步更新',
-      added.chips[0] === '全部7' && added.chips[3] === '打气3' && added.countBefore === '19 / 140', { chips: added.chips, countBefore: added.countBefore });
+    check('投递后写入数据库并回到「全部」置顶新吐槽（3 → 4），清空输入并提示成功',
+      added.ok === true && added.n === 4 && added.active === '全部' && added.firstNew === true &&
+      added.firstName === '帅涛' && added.firstTag === '打气' && added.firstTime === '刚刚' &&
+      added.firstText === '今天高数作业终于写完了，来树洞打个卡！' && added.firstMine === true &&
+      added.textValue === '' && added.nickValue === '' && added.msgHidden === false &&
+      added.msg.indexOf('已投递') >= 0, added);
+    check('标签计数 / Tab 计数 / 横幅同步更新（全部4 / 打气2 / 字数 19）',
+      added.chips[0] === '全部4' && added.chips[3] === '打气2' && added.countBefore === '19 / 140' &&
+      added.tabCount === '4' && added.bannerText.indexOf('共 4 条') >= 0,
+      { chips: added.chips, countBefore: added.countBefore, tabCount: added.tabCount, bannerText: added.bannerText });
     await shot('05-radio-added-1366.png');
 
+    await sleep(1600);
     const ventXss = await evaluate(`(async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (fn) => { for (let i = 0; i < 60; i++) { if (fn()) return true; await wait(60); } return false; };
       window.__xss2 = undefined;
       document.getElementById('bsVentText').value = '<b>加粗</b><img src=x onerror="window.__xss2=1">';
       document.getElementById('bsVentTag').value = '日常';
       document.getElementById('bsVentNick').value = '<i>坏昵称</i>';
       document.getElementById('bsVentForm').querySelector('button[type="submit"]').click();
-      await new Promise(r => setTimeout(r, 150));
+      const ok = await until(() => {
+        const first = document.querySelector('#bsVentList .bs-vent');
+        return first && first.querySelector('.bs-vent-text') && first.querySelector('.bs-vent-text').textContent.trim().indexOf('<b>加粗</b>') === 0 && !document.getElementById('bsVentSubmit').disabled;
+      });
       const first = document.querySelector('#bsVentList .bs-vent');
       const name = first.querySelector('.bs-vent-name');
       const text = first.querySelector('.bs-vent-text');
       return {
+        ok,
         nameChildren: name.children.length,
         nameText: name.textContent,
         textChildren: text.children.length,
@@ -1184,17 +1412,45 @@ async function main() {
         total: document.querySelectorAll('#bsVentList .bs-vent').length
       };
     })()`);
-    check('匿名昵称与吐槽内容按纯文本渲染（无 XSS）',
-      ventXss.total === 8 && ventXss.nameChildren === 0 && ventXss.nameText === '<i>坏昵称</i>' && ventXss.textChildren === 0 && ventXss.textText === '<b>加粗</b><img src=x onerror="window.__xss2=1">' && ventXss.xss === 'none',
-      ventXss);
+    check('自定义昵称与树洞内容按纯文本渲染（无 XSS）',
+      ventXss.ok === true && ventXss.total === 5 && ventXss.nameChildren === 0 &&
+      ventXss.nameText === '<i>坏昵称</i>' && ventXss.textChildren === 0 &&
+      ventXss.textText === '<b>加粗</b><img src=x onerror="window.__xss2=1">' && ventXss.xss === 'none', ventXss);
 
     const filterDaily = await evaluate(`(() => {
       [...document.querySelectorAll('.bs-chip')].find(c => c.dataset.tag === '日常').click();
       const items = [...document.querySelectorAll('#bsVentList .bs-vent')];
-      return { n: items.length, tags: items.map(i => i.querySelector('.bs-vent-tag').textContent.trim()) };
+      return {
+        n: items.length,
+        tags: items.map(i => i.querySelector('.bs-vent-tag').textContent.trim()),
+        allMine: items.every(i => !!i.querySelector('.bs-vent-del'))
+      };
     })()`);
-    check('新投递的「日常」吐槽可被标签筛出（日常 1 → 2）',
-      filterDaily.n === 2 && filterDaily.tags.every(t => t === '日常'), filterDaily);
+    check('新投递的「日常」树洞可被标签筛出（日常 1 → 2），且均带删除按钮',
+      filterDaily.n === 2 && filterDaily.tags.every(t => t === '日常') && filterDaily.allMine === true, filterDaily);
+
+    const delVent = await evaluate(`(async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (fn) => { for (let i = 0; i < 60; i++) { if (fn()) return true; await wait(60); } return false; };
+      [...document.querySelectorAll('.bs-chip')].find(c => c.dataset.tag === '全部').click();
+      const first = document.querySelector('#bsVentList .bs-vent');
+      first.querySelector('.bs-vent-del').click();
+      const ok = await until(() => document.querySelectorAll('#bsVentList .bs-vent').length === 4);
+      return {
+        ok,
+        total: document.querySelectorAll('#bsVentList .bs-vent').length,
+        firstText: document.querySelector('#bsVentList .bs-vent .bs-vent-text').textContent.trim(),
+        msg: document.getElementById('bsVentMsg').textContent.trim(),
+        bannerText: document.getElementById('bsRadioBannerText').textContent.trim()
+      };
+    })()`);
+    const radioDump = await mockDump();
+    check('删除自己的树洞：列表 5 → 4、数据库移除、横幅与提示同步',
+      delVent.ok === true && delVent.total === 4 &&
+      delVent.firstText === '今天高数作业终于写完了，来树洞打个卡！' &&
+      delVent.msg.indexOf('已删除') >= 0 && delVent.bannerText.indexOf('共 4 条') >= 0 &&
+      radioDump.db.buddy_vents.length === 4 && !radioDump.db.buddy_vents.some((v) => v.content.indexOf('<b>加粗</b>') >= 0), delVent);
+    await evaluate(`window.confirm = window.__origConfirm; true`);
 
     // ============================================================
     // [I] 样式约束与多宽度响应式（含房间内页）
@@ -1343,7 +1599,7 @@ async function main() {
               return cr.width > 0 && cr.left >= -1 && cr.right <= vw + 1 && fb.right <= cr.right + 1 && btn.right <= cr.right + 1;
             });
           } else {
-            const comp = document.querySelector('.bs-composer').getBoundingClientRect();
+            const comp = document.getElementById('bsVentForm').getBoundingClientRect();
             const chipEls = [...document.querySelectorAll('.bs-chip')];
             out.cardsOk = comp.width > 0 && comp.right <= vw + 1 && comp.left >= -1 &&
               chipEls.every(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.right <= vw + 1 && getComputedStyle(el).whiteSpace === 'nowrap'; });
@@ -1367,8 +1623,10 @@ async function main() {
     console.log('\n[J] 刷新还原与既有视图回归');
     await evaluate(`document.querySelector('[data-bs-tab="radio"]').click()`);
     await nav(APP + '/', 2600);
+    await sleep(300);
     const afterReload = await evaluate(`(() => {
       const v = document.getElementById('viewBuddy');
+      const p1 = v.querySelector('.bs-post[data-post="88888888-8888-4888-8888-888888888881"]');
       return {
         buddyVisible: v && !v.hidden,
         pageTitle: document.getElementById('pageTitle').textContent.trim(),
@@ -1381,17 +1639,31 @@ async function main() {
         bannerState: document.getElementById('bsRtBanner').dataset.state,
         bannerText: document.getElementById('bsRtText').textContent.trim(),
         rooms: document.querySelectorAll('#bsRoomGrid .bs-room').length,
-        likeText: document.querySelector('.bs-like-btn .bs-num') ? document.querySelector('.bs-like-btn .bs-num').textContent.trim() : '',
+        posts: document.querySelectorAll('#bsPostGrid .bs-post').length,
+        p1Likes: p1 ? p1.querySelector('.bs-like-btn .bs-num').textContent.trim() : '',
+        p1Liked: p1 ? p1.querySelector('.bs-like-btn').classList.contains('is-liked') : false,
+        p1Comments: p1 ? p1.querySelectorAll('.bs-comment').length : 0,
         vents: document.querySelectorAll('#bsVentList .bs-vent').length,
-        firstVent: document.querySelector('.bs-vent-text') ? document.querySelector('.bs-vent-text').textContent.trim() : ''
+        firstVent: document.querySelector('.bs-vent-text') ? document.querySelector('.bs-vent-text').textContent.trim() : '',
+        galleryState: document.getElementById('bsGalleryBanner').dataset.state,
+        galleryText: document.getElementById('bsGalleryBannerText').textContent.trim(),
+        radioState: document.getElementById('bsRadioBanner').dataset.state,
+        radioText: document.getElementById('bsRadioBannerText').textContent.trim(),
+        galleryTabCount: document.querySelector('[data-bs-count="gallery"]').textContent.trim(),
+        radioTabCount: document.querySelector('[data-bs-count="radio"]').textContent.trim()
       };
     })()`);
-    check('刷新后仍停留在伴学空间', afterReload.buddyVisible === true && afterReload.pageTitle === '伴学空间（Demo）' && afterReload.navActive.indexOf('buddy') >= 0, afterReload);
-    check('刷新后演示数据恢复初始态（4 房间 / 点赞 18 / 6 条树洞 / 回到大厅且统计复位）',
-      afterReload.rooms === 4 && afterReload.likeText === '18' && afterReload.vents === 6 &&
+    check('刷新后仍停留在伴学空间', afterReload.buddyVisible === true && afterReload.pageTitle === '伴学空间' && afterReload.navActive.indexOf('buddy') >= 0, afterReload);
+    check('刷新后数据来自 Supabase 持久化（4 条晒图 / 4 条树洞 / post1 点赞 2 且已赞 / 评论 3）',
+      afterReload.rooms === 4 && afterReload.posts === 4 && afterReload.p1Likes === '2' &&
+      afterReload.p1Liked === true && afterReload.p1Comments === 3 &&
+      afterReload.vents === 4 && afterReload.firstVent === '今天高数作业终于写完了，来树洞打个卡！' &&
+      afterReload.galleryTabCount === '4' && afterReload.radioTabCount === '4', afterReload);
+    check('刷新后回到大厅且统计复位，晒图/树洞横幅均为已同步',
       afterReload.statDone === '—' && afterReload.statOnline === '—' && afterReload.statFocus === '未开始' &&
       afterReload.lobbyHidden === false && afterReload.viewHidden === true &&
-      afterReload.firstVent.indexOf('熬夜') >= 0, afterReload);
+      afterReload.galleryState === 'ok' && afterReload.galleryText.indexOf('共 4 条') >= 0 &&
+      afterReload.radioState === 'ok' && afterReload.radioText.indexOf('共 4 条') >= 0, afterReload);
     check('刷新后重新读取实时配置并回到「实时服务就绪」',
       afterReload.bannerState === 'ok' && afterReload.bannerText.indexOf('实时服务就绪') >= 0, afterReload.bannerText);
 
@@ -1453,6 +1725,70 @@ async function main() {
       saved: sessionStorage.getItem('bs_focus_room_v1')
     })`);
     check('点击「退出专注」后清空续播记录并回到大厅', afterExit.lobbyHidden === false && afterExit.saved === null, afterExit);
+
+    // ---- 未执行迁移时的降级提示（不再展示假数据） ----
+    await evaluate(`(() => {
+      window.__realFetch = window.fetch;
+      window.fetch = function (input) {
+        if (String(input).indexOf('/api/buddy/feed') >= 0) {
+          return Promise.resolve(new Response(JSON.stringify({
+            success: true, ready: false, code: 'NO_BUDDY_MIGRATION',
+            migration: 'supabase/migration-v11-buddy-space.sql', posts: [], vents: []
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        }
+        return window.__realFetch.apply(this, arguments);
+      };
+      return true;
+    })()`);
+    await evaluate(`document.querySelector('[data-bs-tab="gallery"]').click()`);
+    await sleep(150);
+    await evaluate(`document.getElementById('bsGalleryRetry').click()`);
+    await sleep(350);
+    const setupHint = await evaluate(`(() => {
+      const b = document.getElementById('bsGalleryBanner');
+      return {
+        state: b.dataset.state,
+        text: document.getElementById('bsGalleryBannerText').textContent.trim(),
+        posts: document.querySelectorAll('#bsPostGrid .bs-post').length,
+        emptyHidden: document.getElementById('bsPostEmpty').hidden,
+        radioState: document.getElementById('bsRadioBanner').dataset.state,
+        radioText: document.getElementById('bsRadioBannerText').textContent.trim(),
+        tabCount: document.querySelector('[data-bs-count="gallery"]').textContent.trim()
+      };
+    })()`);
+    check('未执行迁移时：晒图/树洞横幅提示 SQL 文件名与刷新按钮，仅展示空态不展示假数据',
+      setupHint.state === 'setup' && setupHint.text.indexOf('migration-v11-buddy-space.sql') >= 0 &&
+      setupHint.text.indexOf('刷新') >= 0 && setupHint.posts === 0 && setupHint.emptyHidden === true &&
+      setupHint.radioState === 'setup' && setupHint.radioText.indexOf('migration-v11-buddy-space.sql') >= 0 &&
+      setupHint.tabCount === '0', setupHint);
+
+    const setupBlocked = await evaluate(`(async () => {
+      document.getElementById('bsPostTitle').value = '还没迁移也想发';
+      document.getElementById('bsPostForm').querySelector('button[type="submit"]').click();
+      await new Promise(r => setTimeout(r, 100));
+      return {
+        msg: document.getElementById('bsPostMsg').textContent.trim(),
+        posts: document.querySelectorAll('#bsPostGrid .bs-post').length
+      };
+    })()`);
+    check('未迁移时发布被拦截并提示迁移脚本，不会误报成功',
+      setupBlocked.msg.indexOf('migration-v11-buddy-space.sql') >= 0 && setupBlocked.posts === 0, setupBlocked);
+
+    await evaluate(`(() => {
+      window.fetch = window.__realFetch;
+      document.getElementById('bsPostTitle').value = '';
+      document.getElementById('bsPostMsg').textContent = '';
+      document.getElementById('bsGalleryRetry').click();
+      return true;
+    })()`);
+    await sleep(500);
+    const recoveredUI = await evaluate(`(() => ({
+      state: document.getElementById('bsGalleryBanner').dataset.state,
+      text: document.getElementById('bsGalleryBannerText').textContent.trim(),
+      posts: document.querySelectorAll('#bsPostGrid .bs-post').length
+    }))()`);
+    check('迁移完成后点击刷新即可恢复真实数据（4 条晒图）',
+      recoveredUI.state === 'ok' && recoveredUI.posts === 4 && recoveredUI.text.indexOf('共 4 条') >= 0, recoveredUI);
 
     const regress = await evaluate(`(async () => {
       const clickNav = (k) => document.querySelector('.nav-item[data-nav="' + k + '"]').click();
