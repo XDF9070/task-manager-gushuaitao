@@ -96,8 +96,8 @@ function installFakeRealtime() {
       ch.subscribeCb = cb;
       ch.timer = setTimeout(function () {
         if (ch.removed) return;
-        if (client.__nextFail === 'channelError') {
-          client.__nextFail = '';
+        if (client.__nextFail === 'channelError' || client.__nextFail === 'alwaysChannelError') {
+          if (client.__nextFail === 'channelError') client.__nextFail = '';
           ch.status = 'CHANNEL_ERROR';
           cb('CHANNEL_ERROR');
           return;
@@ -869,7 +869,7 @@ async function main() {
     await evaluate(`(${installFakeRealtime.toString()})()`);
     await evaluate(`document.querySelector('.nav-item[data-nav="buddy"]').click()`);
     await sleep(450);
-    await evaluate(`window.__fakeRealtime.setFail('channelError')`);
+    await evaluate(`window.__fakeRealtime.setFail('alwaysChannelError')`);
     await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click()`);
     await sleep(220);
     const retrying = await evaluate(`(() => {
@@ -883,11 +883,12 @@ async function main() {
         removed: ch.removed
       };
     })()`);
-    check('首次订阅 CHANNEL_ERROR 时保持“连接中”等待自动重试（不立即降级）',
+    check('首次订阅失败先清理旧频道并保持“连接中”，立即排下一次自动重试（不立即降级）',
       retrying.bannerState === 'loading' && retrying.bannerText.indexOf('正在连接实时同桌') >= 0 &&
-      retrying.retryHidden === true && retrying.members === 1 && retrying.removed === false, retrying);
+      retrying.bannerText.indexOf('正在自动重试') < 0 && retrying.bannerText.indexOf('已降级') < 0 &&
+      retrying.retryHidden === true && retrying.members === 1 && retrying.removed === true, retrying);
 
-    // 等待 15 秒连接超时兜底
+    // 等待 15 秒降级窗口：期间应已自动重试多次仍失败
     await sleep(15400);
     const connFail = await evaluate(`(() => {
       const snap = window.__fakeRealtime.snapshot();
@@ -899,42 +900,54 @@ async function main() {
         members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
         online: document.getElementById('bsInroomOnline').textContent.trim(),
         elapsed: document.querySelector('#bsMemberGrid .bs-member .bs-elapsed').textContent.trim(),
-        topic: ch.topic, removed: ch.removed
+        topic: ch.topic, channels: snap.length,
+        allMath: snap.every(c => c.topic === 'study-room:math'),
+        liveInRoom: Object.keys(window.__fakeRealtime.server['study-room:math'] || {}).length
       };
     })()`);
-    check('超过重试窗口仍未订阅时提示实时连接失败并降级为本地单人计时',
+    check('超过 15 秒降级窗口仍未连上：提示实时连接失败并降级为本地单人计时，同时后台继续重试',
       connFail.bannerState === 'warn' && connFail.bannerText.indexOf('实时连接失败') >= 0 &&
-      connFail.bannerText.indexOf('已降级为本地单人计时') >= 0 && connFail.retryHidden === false &&
+      connFail.bannerText.indexOf('已降级为本地单人计时') >= 0 &&
+      connFail.bannerText.indexOf('正在自动重试') >= 0 && connFail.retryHidden === false &&
       connFail.members === 1 && connFail.online === '1' && connFail.topic === 'study-room:math' &&
-      connFail.removed === true, connFail);
+      connFail.allMath === true && connFail.channels >= 3 && connFail.liveInRoom === 0, connFail);
 
     const failElapsed1 = hmsSeconds(connFail.elapsed);
-    await sleep(1200);
-    const failElapsed2 = await evaluate(`document.getElementById('bsRtRetry').click(), document.querySelector('#bsMemberGrid .bs-member .bs-elapsed').textContent.trim()`);
-    await sleep(300);
-    const retried = await evaluate(`(() => {
-      const snap = window.__fakeRealtime.snapshot();
-      const ch = snap[snap.length - 1];
-      const c = document.querySelector('#bsMemberGrid .bs-member');
-      return {
-        channels: snap.length,
-        topic: ch.topic, status: ch.status, tracked: ch.tracked, removed: ch.removed,
-        lastTrack: ch.lastTrack,
-        bannerState: document.getElementById('bsRtBanner').dataset.state,
-        bannerText: document.getElementById('bsRtText').textContent.trim(),
-        retryHidden: document.getElementById('bsRtRetry').hidden,
-        members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
-        online: document.getElementById('bsInroomOnline').textContent.trim(),
-        elapsed: c ? c.querySelector('.bs-elapsed').textContent.trim() : ''
-      };
-    })()`);
-    check('本地降级期间计时持续走秒', hmsSeconds(failElapsed2) >= failElapsed1 + 1, { failElapsed1, failElapsed2 });
-    check('点击重试后重新订阅并 track，计时不清零、回到实时在线',
-      retried.channels === 2 && retried.topic === 'study-room:math' && retried.status === 'SUBSCRIBED' &&
-      retried.tracked === true && retried.removed === false &&
-      retried.bannerState === 'ok' && retried.bannerText.indexOf('在线 1 人') >= 0 &&
-      retried.retryHidden === true && retried.members === 1 && retried.online === '1' &&
-      hmsSeconds(retried.elapsed) >= hmsSeconds(failElapsed2), retried);
+
+    // 模拟网络恢复：不点按钮，等待后台自动重试连上
+    await evaluate(`window.__fakeRealtime.setFail('')`);
+    let auto = null;
+    const waitStart = Date.now();
+    while (Date.now() - waitStart < 12000) {
+      await sleep(300);
+      auto = await evaluate(`(() => {
+        const snap = window.__fakeRealtime.snapshot();
+        const ch = snap[snap.length - 1];
+        const c = document.querySelector('#bsMemberGrid .bs-member');
+        return {
+          channels: snap.length,
+          topic: ch.topic, status: ch.status, tracked: ch.tracked, removed: ch.removed,
+          bannerState: document.getElementById('bsRtBanner').dataset.state,
+          bannerText: document.getElementById('bsRtText').textContent.trim(),
+          retryHidden: document.getElementById('bsRtRetry').hidden,
+          members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
+          online: document.getElementById('bsInroomOnline').textContent.trim(),
+          elapsed: c ? c.querySelector('.bs-elapsed').textContent.trim() : ''
+        };
+      })()`);
+      if (auto && auto.bannerState === 'ok' && auto.status === 'SUBSCRIBED' && auto.tracked) break;
+    }
+    check('降级为本地计时后网络恢复：后台自动重试无需点击即可回到实时在线，计时不清零',
+      !!auto && auto.bannerState === 'ok' && auto.bannerText.indexOf('实时同桌已连接') >= 0 &&
+      auto.bannerText.indexOf('在线 1 人') >= 0 && auto.topic === 'study-room:math' &&
+      auto.status === 'SUBSCRIBED' && auto.tracked === true && auto.removed === false &&
+      auto.channels >= connFail.channels && auto.retryHidden === true && auto.members === 1 &&
+      auto.online === '1' && hmsSeconds(auto.elapsed) >= failElapsed1,
+      Object.assign({ failElapsed1, waitedMs: Date.now() - waitStart }, auto));
+
+    check('降级与自动重连期间本地计时持续走秒且时钟未重置',
+      hmsSeconds(auto ? auto.elapsed : '') >= hmsSeconds(connFail.elapsed),
+      { before: connFail.elapsed, after: auto && auto.elapsed });
 
     // 退出本次频道（untrack + removeChannel），再测 track 失败
     const exitAfterRetry = await evaluate(`(() => {

@@ -18,7 +18,10 @@
 
   var ICON_NS = 'http://www.w3.org/2000/svg';
   var RT_TOPIC_PREFIX = 'study-room:';
-  var RT_CONNECT_TIMEOUT = 15000;
+  var RT_CONNECT_TIMEOUT = 15000;   // 进入房间后，超过该时长仍未连上则先降级为本地计时（同时后台继续重试）
+  var RT_JOIN_TIMEOUT = 12000;      // 单次订阅的最长等待
+  var RT_RETRY_MIN = 1500;
+  var RT_RETRY_MAX = 5000;
   var RT_MAX_MEMBERS = 200;
 
   /* ================= 预设数据 ================= */
@@ -126,9 +129,15 @@
     epoch: 0,
     status: 'idle',     // idle / connecting / connected / reconnecting / local
     subscribed: false,
-    everSubscribed: false,
+    everSubscribed: false, // 本次进房会话内是否成功连接过（用于区分首次连接与断线重连）
     tracked: false,
-    timer: null,
+    timer: null,          // 单次订阅看门狗
+    retryTimer: null,     // 下一次重试定时器
+    degradeTimer: null,   // 降级倒计时
+    retryCount: 0,
+    startedAt: 0,
+    deadline: 0,
+    autoRetry: false,
     joinedAt: 0,
     task: '',
     users: []           // 最近一次 Presence 同步到的成员列表
@@ -388,7 +397,8 @@
     if (!window.supabase || typeof window.supabase.createClient !== 'function') return null;
     try {
       rt.client = window.supabase.createClient(rt.cfg.url, rt.cfg.anonKey, {
-        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+        realtime: { timeout: RT_JOIN_TIMEOUT, heartbeatIntervalMs: 15000 }
       });
     } catch (_) {
       rt.client = null;
@@ -424,8 +434,10 @@
       } else if (rt.status === 'connecting' || rt.status === 'reconnecting') {
         state = 'loading';
         text = rt.status === 'reconnecting' ? '实时连接中断，正在重连…' : '正在连接实时同桌…';
+        if (rt.retryCount > 0) text += '（第 ' + rt.retryCount + ' 次重试）';
       } else {
         text = '未连接实时同桌（' + rtReasonText() + '），已降级为本地单人计时';
+        if (rt.autoRetry && rt.reason === 'CONNECT_FAILED') text += '，正在自动重试…';
         retry = rt.reason === 'CONNECT_FAILED' || rt.reason === 'CONFIG_FAILED';
       }
     } else if (rt.available) {
@@ -487,6 +499,17 @@
   function clearConnectTimer() {
     if (rt.timer) { clearTimeout(rt.timer); rt.timer = null; }
   }
+  function clearRetryTimer() {
+    if (rt.retryTimer) { clearTimeout(rt.retryTimer); rt.retryTimer = null; }
+  }
+  function clearDegradeTimer() {
+    if (rt.degradeTimer) { clearTimeout(rt.degradeTimer); rt.degradeTimer = null; }
+  }
+  function clearAllTimers() {
+    clearConnectTimer();
+    clearRetryTimer();
+    clearDegradeTimer();
+  }
 
   function dropChannel() {
     clearConnectTimer();
@@ -496,7 +519,6 @@
     var wasTracked = rt.tracked;
     rt.channel = null;
     rt.subscribed = false;
-    rt.everSubscribed = false;
     rt.tracked = false;
     if (!ch) return;
     try {
@@ -526,15 +548,106 @@
     };
   }
 
+  /* 硬降级：未登录 / 缺公共密钥 / 组件缺失 / 配置读取失败（不自动重连，CONFIG_FAILED 可手动重试） */
   function degrade(reason) {
     rt.reason = reason || rt.reason || 'CONFIG_FAILED';
+    clearAllTimers();
     dropChannel();
     if (!focusId) { renderRtBanner(); return; }
     rt.status = 'local';
+    rt.autoRetry = false;
     rt.users = [];
     renderRtBanner();
     renderMembers();
     renderStats();
+  }
+
+  /* 连接失败：先切到本地单人计时保证可用，并在后台持续自动重试直到连上 */
+  function fallbackToLocal() {
+    if (!focusId) return;
+    clearDegradeTimer();
+    // 若当前还有一次探测在途，保留它；等它失败后再排下一次，避免频繁断开重连
+    if (rt.reason !== 'CONNECT_FAILED') rt.users = [];
+    rt.reason = 'CONNECT_FAILED';
+    rt.autoRetry = true;
+    rt.status = 'local';
+    renderRtBanner();
+    renderMembers();
+    renderStats();
+    if (!rt.channel && !rt.retryTimer) scheduleRetry(2500);
+  }
+
+  function armDegradeTimer(deadline) {
+    clearDegradeTimer();
+    rt.deadline = deadline;
+    var remain = deadline - Date.now();
+    if (remain <= 0) { fallbackToLocal(); return; }
+    rt.degradeTimer = setTimeout(function () {
+      rt.degradeTimer = null;
+      if (!focusId) return;
+      if (rt.status !== 'connected') fallbackToLocal();
+    }, remain);
+  }
+
+  function scheduleRetry(delay) {
+    if (!focusId || rt.status === 'connected') return;
+    clearRetryTimer();
+    rt.retryCount += 1;
+    var d = delay != null ? delay : Math.min(RT_RETRY_MIN + (rt.retryCount - 1) * 1000, RT_RETRY_MAX);
+    rt.retryTimer = setTimeout(function () {
+      rt.retryTimer = null;
+      if (!focusId || rt.status === 'connected') return;
+      startAttempt();
+    }, d);
+    renderRtBanner();
+  }
+
+  function startAttempt() {
+    if (!focusId) return;
+    var room = findRoom(focusId);
+    if (!room) return;
+    if (!rt.available || !rt.cfg || !rt.cfg.user) {
+      if (rt.reason === 'CONFIG_FAILED') {
+        loadConfig(true).then(function (cfg) {
+          if (!focusId) return;
+          if (!cfg || !rt.available || !rt.cfg || !rt.cfg.user) {
+            degrade(rt.reason || 'CONFIG_FAILED');
+            return;
+          }
+          connectRoom(room);
+        });
+      }
+      return;
+    }
+    connectRoom(room);
+  }
+
+  /* 一次连接尝试失败（订阅超时/频道错误/客户端超时） */
+  function handleConnectFailure() {
+    if (!focusId) return;
+    clearConnectTimer();
+    dropChannel();
+    if (!rt.deadline) {
+      var base = rt.everSubscribed ? Date.now() : (rt.startedAt || Date.now());
+      rt.deadline = base + RT_CONNECT_TIMEOUT;
+    }
+    if (rt.status === 'local' || Date.now() >= rt.deadline) {
+      fallbackToLocal();
+      return;
+    }
+    rt.status = rt.everSubscribed ? 'reconnecting' : 'connecting';
+    renderMembers();
+    renderStats();
+    renderRtBanner();
+    armDegradeTimer(rt.deadline);
+    scheduleRetry();
+  }
+
+  function trackFailed() {
+    if (!focusId) return;
+    clearConnectTimer();
+    dropChannel(); // 先 untrack + removeChannel，再进入本地模式并安排重试
+    fallbackToLocal();
   }
 
   function trackSelf(channel, epoch) {
@@ -545,28 +658,36 @@
       if (p && typeof p.then === 'function') {
         p.then(function (res) {
           if (epoch !== rt.epoch || rt.channel !== channel) return;
-          if (res !== 'ok') { degrade('CONNECT_FAILED'); return; }
+          if (res !== 'ok') { trackFailed(); return; }
+          rt.reason = '';
+          rt.autoRetry = false;
+          rt.retryCount = 0;
+          rt.deadline = 0;
+          clearAllTimers();
+          rt.status = 'connected';
           handlePresenceSync();
         }).catch(function () {
           if (epoch !== rt.epoch || rt.channel !== channel) return;
-          degrade('CONNECT_FAILED');
+          trackFailed();
         });
       }
     } catch (_) {
-      if (epoch === rt.epoch && rt.channel === channel) degrade('CONNECT_FAILED');
+      if (epoch === rt.epoch && rt.channel === channel) trackFailed();
     }
   }
 
   function connectRoom(room) {
     var client = ensureClient();
     if (!client || !rt.cfg || !rt.cfg.user) { degrade(rt.reason || 'CONFIG_FAILED'); return; }
+    clearRetryTimer();
+    clearConnectTimer();
     dropChannel();
     var epoch = rt.epoch;
     rt.reason = '';
-    rt.status = 'connecting';
+    var probing = rt.status === 'local'; // 本地降级期间的静默重试：成功后直接切回实时
+    if (!probing) rt.status = rt.everSubscribed ? 'reconnecting' : 'connecting';
     rt.subscribed = false;
     rt.tracked = false;
-    rt.users = [];
 
     var me = rt.cfg.user;
     var topic = RT_TOPIC_PREFIX + room.id;
@@ -597,8 +718,8 @@
 
     rt.timer = setTimeout(function () {
       if (!alive()) return;
-      if (!rt.subscribed) degrade('CONNECT_FAILED');
-    }, RT_CONNECT_TIMEOUT);
+      if (!rt.subscribed) handleConnectFailure();
+    }, RT_JOIN_TIMEOUT + 2000);
 
     try {
       channel.subscribe(function (status) {
@@ -607,28 +728,16 @@
           clearConnectTimer();
           rt.subscribed = true;
           rt.everSubscribed = true;
-          rt.status = 'connected';
-          // 首次订阅与断线重连都会走到这里：用同一个 joined_at 重新 track
+          if (!probing) rt.status = 'connected';
+          // 首次订阅、自动重试与断线重连都会走到这里：用同一个 joined_at 重新 track
           trackSelf(channel, epoch);
           renderRtBanner();
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-          if (!rt.everSubscribed) {
-            // 首次连接失败：保持 connecting，交给 connectRoom 里的超时兜底，期间由 supabase-js 自动重试
-            return;
-          }
-          // 已连接后断线：显示“重连中”，给一个重连窗口，超时仍未恢复再降级
-          clearConnectTimer();
-          rt.subscribed = false;
-          rt.status = 'reconnecting';
-          rt.timer = setTimeout(function () {
-            if (!alive()) return;
-            if (rt.status !== 'connected') degrade('CONNECT_FAILED');
-          }, RT_CONNECT_TIMEOUT);
-          renderRtBanner();
+          handleConnectFailure();
         }
-      });
+      }, RT_JOIN_TIMEOUT);
     } catch (_) {
-      degrade('CONNECT_FAILED');
+      handleConnectFailure();
     }
   }
 
@@ -654,7 +763,13 @@
     if (focusId) exitRoom();
 
     focusId = id;
+    clearAllTimers();
     rt.joinedAt = Date.now();
+    rt.startedAt = Date.now();
+    rt.deadline = 0;
+    rt.everSubscribed = false;
+    rt.autoRetry = false;
+    rt.retryCount = 0;
     rt.task = room.task;
     rt.users = [];
     rt.status = 'connecting';
@@ -688,10 +803,16 @@
 
   function exitRoom() {
     if (!focusId && !rt.channel) return;
+    clearAllTimers();
     dropChannel();
     stopTicker();
     focusId = null;
     rt.joinedAt = 0;
+    rt.startedAt = 0;
+    rt.deadline = 0;
+    rt.everSubscribed = false;
+    rt.autoRetry = false;
+    rt.retryCount = 0;
     rt.task = '';
     rt.users = [];
     rt.status = 'idle';
@@ -710,7 +831,14 @@
     }
     var room = findRoom(focusId);
     if (!room) return;
+    clearAllTimers();
     dropChannel();
+    rt.startedAt = Date.now();
+    rt.deadline = 0;
+    rt.everSubscribed = false;
+    rt.autoRetry = false;
+    rt.retryCount = 0;
+    rt.reason = '';
     rt.status = 'connecting';
     rt.users = [];
     rt.subscribed = false;
