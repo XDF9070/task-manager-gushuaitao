@@ -1395,6 +1395,65 @@ async function main() {
     check('刷新后重新读取实时配置并回到「实时服务就绪」',
       afterReload.bannerState === 'ok' && afterReload.bannerText.indexOf('实时服务就绪') >= 0, afterReload.bannerText);
 
+    // ---- 专注中刷新：自动回到原房间并延续计时 ----
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installFakeRealtime.toString()})();
+      (function () {
+        var fake = window.supabase;
+        try {
+          Object.defineProperty(window, 'supabase', {
+            configurable: true,
+            get: function () { return fake; },
+            set: function () {}
+          });
+        } catch (e) {}
+      })();` });
+    await nav(APP + '/', 2200);
+    await evaluate(`document.querySelector('.nav-item[data-nav="buddy"]').click()`);
+    await sleep(350);
+    await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click()`);
+    await sleep(1300);
+    const beforeRefresh = await evaluate(`(() => {
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      return {
+        roomVisible: !document.getElementById('bsRoomView').hidden,
+        elapsed: document.querySelector('#bsMemberGrid .bs-member .bs-elapsed').textContent.trim(),
+        joinedAt: ch.lastTrack ? ch.lastTrack.joined_at : 0,
+        bannerOk: document.getElementById('bsRtBanner').dataset.state === 'ok'
+      };
+    })()`);
+    await sleep(1200);
+    await nav(APP + '/', 2400);
+    const afterRefresh = await evaluate(`(() => {
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      return {
+        roomVisible: !document.getElementById('bsRoomView').hidden,
+        lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+        elapsed: document.querySelector('#bsMemberGrid .bs-member .bs-elapsed') ? document.querySelector('#bsMemberGrid .bs-member .bs-elapsed').textContent.trim() : '',
+        joinedAt: ch && ch.lastTrack ? ch.lastTrack.joined_at : 0,
+        topic: ch ? ch.topic : '',
+        tracked: ch ? ch.tracked : false,
+        online: (document.getElementById('bsInroomOnline') || {}).textContent || '',
+        bannerOk: document.getElementById('bsRtBanner').dataset.state === 'ok'
+      };
+    })()`);
+    check('专注中刷新页面：自动回到原房间、重新 track 且已专注计时延续不清零',
+      beforeRefresh.roomVisible === true && beforeRefresh.bannerOk === true &&
+      afterRefresh.roomVisible === true && afterRefresh.lobbyHidden === true &&
+      afterRefresh.topic === 'study-room:math' && afterRefresh.tracked === true &&
+      afterRefresh.bannerOk === true && afterRefresh.online === '1' &&
+      afterRefresh.joinedAt === beforeRefresh.joinedAt &&
+      hmsSeconds(afterRefresh.elapsed) >= hmsSeconds(beforeRefresh.elapsed) + 1,
+      { beforeRefresh, afterRefresh });
+    await evaluate(`document.getElementById('bsRoomExit').click()`);
+    await sleep(200);
+    const afterExit = await evaluate(`({
+      lobbyHidden: document.getElementById('bsRoomLobby').hidden,
+      saved: sessionStorage.getItem('bs_focus_room_v1')
+    })`);
+    check('点击「退出专注」后清空续播记录并回到大厅', afterExit.lobbyHidden === false && afterExit.saved === null, afterExit);
+
     const regress = await evaluate(`(async () => {
       const clickNav = (k) => document.querySelector('.nav-item[data-nav="' + k + '"]').click();
       clickNav('tasks');

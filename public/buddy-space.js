@@ -209,6 +209,34 @@
     return null;
   }
 
+  /* ================= 专注房间续播（刷新后自动回到原房间，计时不清零） ================= */
+  var FOCUS_KEY = 'bs_focus_room_v1';
+  var FOCUS_MAX_AGE = 12 * 3600 * 1000;
+
+  function writeFocus(roomId, joinedAt) {
+    try {
+      if (!roomId) { sessionStorage.removeItem(FOCUS_KEY); return; }
+      sessionStorage.setItem(FOCUS_KEY, JSON.stringify({ room: String(roomId), joined_at: Number(joinedAt) || Date.now() }));
+    } catch (_) {}
+  }
+
+  function readFocus() {
+    try {
+      var raw = sessionStorage.getItem(FOCUS_KEY);
+      if (!raw) return null;
+      var o = JSON.parse(raw);
+      if (!o || typeof o.room !== 'string' || !findRoom(o.room)) return null;
+      var j = Number(o.joined_at) || 0;
+      var now = Date.now();
+      if (!isFinite(j) || j <= 0 || j > now || now - j > FOCUS_MAX_AGE) j = now;
+      return { room: o.room, joined_at: j };
+    } catch (_) { return null; }
+  }
+
+  function clearFocus() {
+    try { sessionStorage.removeItem(FOCUS_KEY); } catch (_) {}
+  }
+
   /* ================= 身份 ================= */
   function identity() {
     if (rt.cfg && rt.cfg.user && rt.cfg.user.id) return rt.cfg.user;
@@ -757,15 +785,20 @@
     renderRtBanner();
   }
 
-  function enterRoom(id) {
+  function enterRoom(id, savedJoinedAt) {
     var room = findRoom(id);
     if (!room || focusId === id) return;
     if (focusId) exitRoom();
 
+    var now = Date.now();
+    var joinedAt = Number(savedJoinedAt) || 0;
+    if (!isFinite(joinedAt) || joinedAt <= 0 || joinedAt > now || now - joinedAt > FOCUS_MAX_AGE) joinedAt = now;
+
     focusId = id;
     clearAllTimers();
-    rt.joinedAt = Date.now();
-    rt.startedAt = Date.now();
+    rt.joinedAt = joinedAt;
+    rt.startedAt = now;
+    writeFocus(id, joinedAt);
     rt.deadline = 0;
     rt.everSubscribed = false;
     rt.autoRetry = false;
@@ -801,7 +834,8 @@
     });
   }
 
-  function exitRoom() {
+  function exitRoom(keepSaved) {
+    if (!keepSaved) clearFocus();
     if (!focusId && !rt.channel) return;
     clearAllTimers();
     dropChannel();
@@ -1389,7 +1423,14 @@
   function open() {
     if (!mounted) mount();
     active = true;
-    if (!focusId) showLobbyView();
+    if (!focusId) {
+      var saved = readFocus();
+      if (saved) {
+        enterRoom(saved.room, saved.joined_at);
+      } else {
+        showLobbyView();
+      }
+    }
     switchTab(activeTab);
     renderStats();
     renderRtBanner();
@@ -1404,7 +1445,7 @@
   }
 
   window.addEventListener('pagehide', function () {
-    if (focusId || rt.channel) exitRoom();
+    if (focusId || rt.channel) exitRoom(true);
   });
 
   window.BuddySpace = { open: open, close: close };
