@@ -18,7 +18,7 @@
 
   var ICON_NS = 'http://www.w3.org/2000/svg';
   var RT_TOPIC_PREFIX = 'study-room:';
-  var RT_CONNECT_TIMEOUT = 8000;
+  var RT_CONNECT_TIMEOUT = 15000;
   var RT_MAX_MEMBERS = 200;
 
   /* ================= 预设数据 ================= */
@@ -124,8 +124,9 @@
     client: null,
     channel: null,
     epoch: 0,
-    status: 'idle',     // idle / connecting / connected / local
+    status: 'idle',     // idle / connecting / connected / reconnecting / local
     subscribed: false,
+    everSubscribed: false,
     tracked: false,
     timer: null,
     joinedAt: 0,
@@ -420,9 +421,9 @@
       if (rt.status === 'connected') {
         state = 'ok';
         text = '实时同桌已连接 · ' + RT_TOPIC_PREFIX + focusId + ' · 在线 ' + getOnlineUsers().length + ' 人';
-      } else if (rt.status === 'connecting') {
+      } else if (rt.status === 'connecting' || rt.status === 'reconnecting') {
         state = 'loading';
-        text = '正在连接实时同桌…';
+        text = rt.status === 'reconnecting' ? '实时连接中断，正在重连…' : '正在连接实时同桌…';
       } else {
         text = '未连接实时同桌（' + rtReasonText() + '），已降级为本地单人计时';
         retry = rt.reason === 'CONNECT_FAILED' || rt.reason === 'CONFIG_FAILED';
@@ -495,6 +496,7 @@
     var wasTracked = rt.tracked;
     rt.channel = null;
     rt.subscribed = false;
+    rt.everSubscribed = false;
     rt.tracked = false;
     if (!ch) return;
     try {
@@ -604,12 +606,25 @@
         if (status === 'SUBSCRIBED') {
           clearConnectTimer();
           rt.subscribed = true;
+          rt.everSubscribed = true;
           rt.status = 'connected';
           // 首次订阅与断线重连都会走到这里：用同一个 joined_at 重新 track
           trackSelf(channel, epoch);
           renderRtBanner();
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-          degrade('CONNECT_FAILED');
+          if (!rt.everSubscribed) {
+            // 首次连接失败：保持 connecting，交给 connectRoom 里的超时兜底，期间由 supabase-js 自动重试
+            return;
+          }
+          // 已连接后断线：显示“重连中”，给一个重连窗口，超时仍未恢复再降级
+          clearConnectTimer();
+          rt.subscribed = false;
+          rt.status = 'reconnecting';
+          rt.timer = setTimeout(function () {
+            if (!alive()) return;
+            if (rt.status !== 'connected') degrade('CONNECT_FAILED');
+          }, RT_CONNECT_TIMEOUT);
+          renderRtBanner();
         }
       });
     } catch (_) {

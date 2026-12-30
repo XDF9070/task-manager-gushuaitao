@@ -694,7 +694,22 @@ const REALTIME_ANON_KEY = (() => {
   return anon;
 })();
 
-app.get('/api/realtime/config', (req, res) => {
+// 服务端探针：验证部署环境里的公共密钥是否真的被 Supabase 接受（只暴露布尔值，不泄露密钥）
+let rtKeyProbe = { at: 0, valid: null };
+async function probeRealtimeKey() {
+  if (!REALTIME_ANON_KEY) return null;
+  if (Date.now() - rtKeyProbe.at < 5 * 60 * 1000) return rtKeyProbe.valid;
+  rtKeyProbe.at = Date.now();
+  try {
+    const r = await fetch(REALTIME_URL + '/auth/v1/settings', { headers: { apikey: REALTIME_ANON_KEY } });
+    rtKeyProbe.valid = !!r.ok;
+  } catch (_) {
+    rtKeyProbe.valid = null;
+  }
+  return rtKeyProbe.valid;
+}
+
+app.get('/api/realtime/config', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     const session = getSession(req);
@@ -705,10 +720,12 @@ app.get('/api/realtime/config', (req, res) => {
         }
       : null;
     const enabled = !!(user && REALTIME_ANON_KEY);
+    const keyValid = await probeRealtimeKey();
     res.json({
       success: true,
       authenticated: !!user,
       realtimeConfigured: !!REALTIME_ANON_KEY,
+      realtimeKey: { configured: !!REALTIME_ANON_KEY, length: REALTIME_ANON_KEY.length, valid: keyValid },
       user,
       realtime: enabled
         ? { enabled: true, url: REALTIME_URL, anonKey: REALTIME_ANON_KEY }

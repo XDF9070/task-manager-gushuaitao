@@ -872,6 +872,23 @@ async function main() {
     await evaluate(`window.__fakeRealtime.setFail('channelError')`);
     await evaluate(`document.querySelector('#bsRoomGrid .bs-room[data-room="math"] [data-bs-act="enter"]').click()`);
     await sleep(220);
+    const retrying = await evaluate(`(() => {
+      const snap = window.__fakeRealtime.snapshot();
+      const ch = snap[snap.length - 1];
+      return {
+        bannerState: document.getElementById('bsRtBanner').dataset.state,
+        bannerText: document.getElementById('bsRtText').textContent.trim(),
+        retryHidden: document.getElementById('bsRtRetry').hidden,
+        members: document.querySelectorAll('#bsMemberGrid .bs-member').length,
+        removed: ch.removed
+      };
+    })()`);
+    check('首次订阅 CHANNEL_ERROR 时保持“连接中”等待自动重试（不立即降级）',
+      retrying.bannerState === 'loading' && retrying.bannerText.indexOf('正在连接实时同桌') >= 0 &&
+      retrying.retryHidden === true && retrying.members === 1 && retrying.removed === false, retrying);
+
+    // 等待 15 秒连接超时兜底
+    await sleep(15400);
     const connFail = await evaluate(`(() => {
       const snap = window.__fakeRealtime.snapshot();
       const ch = snap[snap.length - 1];
@@ -885,7 +902,7 @@ async function main() {
         topic: ch.topic, removed: ch.removed
       };
     })()`);
-    check('频道订阅失败（CHANNEL_ERROR）时提示并降级为本地单人计时',
+    check('超过重试窗口仍未订阅时提示实时连接失败并降级为本地单人计时',
       connFail.bannerState === 'warn' && connFail.bannerText.indexOf('实时连接失败') >= 0 &&
       connFail.bannerText.indexOf('已降级为本地单人计时') >= 0 && connFail.retryHidden === false &&
       connFail.members === 1 && connFail.online === '1' && connFail.topic === 'study-room:math' &&
