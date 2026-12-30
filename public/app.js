@@ -20,6 +20,8 @@
     pomStats: '/api/pomodoro/stats',
     heatmap: '/api/stats/heatmap',
     overview: '/api/stats/overview',
+    reviewWeekly: '/api/review/weekly',
+    reviewAi: '/api/review/weekly/ai',
     export: '/api/export',
     import: '/api/import',
     aiStatus: '/api/ai/status',
@@ -96,6 +98,16 @@
     aiPlan: null,        // AI 拆解出的任务清单（待确认写入）
     aiPlanBusy: false,   // 防重复点击：生成中 / 写入中
     lastUserMsg: '',     // 最近一次用户输入，供「拆成任务」复用
+    // 每周复盘（第 4 步）：数据由服务端 /api/review/weekly 聚合，前端只负责渲染与周切换
+    review: {
+      week: null,        // 当前查看的周期锚点（YYYY-MM-DD，空 = 本周）
+      data: null,
+      loading: false,
+      error: null,
+      seq: 0,            // 请求序号：只接受最后一次请求的结果
+      fetchedAt: 0,
+      ai: { busy: false, reply: '', error: '', week: '' }
+    },
     view: 'dashboard',
     dashTab: 'all',
     dashRange: 7,
@@ -3148,7 +3160,259 @@
   // ============================================================
   // 数据分析
   // ============================================================
+  // ============================================================
+  // 每周复盘（第 4 步新增）
+  //   · 数据来自 GET /api/review/weekly?week=YYYY-MM-DD（周一~周日，服务端按归属过滤）
+  //   · 前端只做：周切换、指标/图表渲染、可选 AI 点评（失败不影响数据展示）
+  // ============================================================
+  const safeColor = (c) => (/^#[0-9a-fA-F]{3,8}$/.test(String(c || '')) ? c : '#7c6cf0');
+  const fmtMd = (dateStr) => {
+    if (!dateStr) return '';
+    const [, m, d] = dateStr.split('-').map(Number);
+    return `${m}/${d}`;
+  };
+  const fmtYmd = (dateStr) => String(dateStr || '').replace(/-/g, '.');
+
+  function wrDeltaText(cur, prev, unit = '') {
+    const diff = Number(cur || 0) - Number(prev || 0);
+    if (!diff) return { text: '与上周持平', dir: 'flat' };
+    return { text: `较上周 ${diff > 0 ? '+' : '−'}${Math.abs(diff)}${unit}`, dir: diff > 0 ? 'up' : 'down' };
+  }
+
+  async function loadWeeklyReview(force = false) {
+    const r = state.review;
+    const now = Date.now();
+    // 8 秒内重复进入 / 窗口缩放不重复请求；手动切周、点重试时 force=true
+    if (!force && r.data && now - r.fetchedAt < 8000) { renderWeeklyReview(); return; }
+
+    const seq = ++r.seq;
+    const anchor = r.week || todayStr();
+    const prevStart = r.data && r.data.week ? r.data.week.start : '';
+    r.loading = true;
+    r.error = null;
+    renderWeeklyReview();
+
+    try {
+      const json = await api(`${API.reviewWeekly}?week=${encodeURIComponent(anchor)}`);
+      if (seq !== r.seq) return;
+      r.data = json.data;
+      r.week = json.data.week.anchor;
+      r.loading = false;
+      r.error = null;
+      r.fetchedAt = Date.now();
+      // 切到别的周时清掉上一周的 AI 点评
+      if (prevStart !== r.data.week.start) {
+        r.ai = { busy: false, reply: '', error: '', week: '' };
+      }
+      renderWeeklyReview();
+    } catch (err) {
+      if (seq !== r.seq) return;
+      r.loading = false;
+      r.error = err.message || '加载失败';
+      renderWeeklyReview();
+    }
+  }
+
+  function renderWeeklyReview() {
+    const r = state.review;
+    const d = r.data;
+    const banner = $('#wrBanner');
+    const body = $('#wrBody');
+    if (!banner || !body) return;
+
+    const showBanner = (html, cls) => {
+      banner.hidden = false;
+      banner.className = 'wr-banner' + (cls ? ' ' + cls : '');
+      banner.innerHTML = html;
+    };
+
+    if (!d) {
+      body.hidden = true;
+      if (r.error) {
+        setText('#wrRange', '加载失败');
+        showBanner(`<span>加载失败：${esc(r.error)}</span><button class="wr-retry" id="wrRetry" type="button">重试</button>`, 'is-err');
+        $('#wrRetry')?.addEventListener('click', () => loadWeeklyReview(true));
+      } else {
+        setText('#wrRange', '加载中…');
+        showBanner('正在汇总本周的任务与专注数据…', '');
+      }
+      return;
+    }
+
+    const w = d.week;
+    setText('#wrRange', `${fmtYmd(w.start)} – ${fmtYmd(w.end)}`);
+    const badge = $('#wrBadge');
+    if (badge) badge.hidden = !w.isCurrent;
+    const back = $('#wrBackCur');
+    if (back) back.hidden = !!w.isCurrent;
+    const nextBtn = $('#wrNext');
+    if (nextBtn) nextBtn.disabled = !w.nextAnchor;
+
+    let note = '';
+    let noteCls = 'is-note';
+    if (r.error) {
+      note = `<span>刷新失败，当前显示的是上次结果：${esc(r.error)}</span>`;
+      noteCls = 'is-err';
+    } else if (d.degraded && d.degraded.task_events) {
+      note = '<span>未检测到 task_events 表，完成数暂按任务完成时间统计（执行 V3 迁移后更准确）</span>';
+    }
+    if (note) showBanner(note, noteCls); else banner.hidden = true;
+
+    body.hidden = false;
+    renderReviewKpis(d);
+    renderReviewDaily(d);
+    renderReviewCats(d);
+    renderReviewFocus(d);
+
+    const sumEl = $('#wrSummary');
+    if (sumEl) sumEl.innerHTML = `<p>${esc(d.summary || '')}</p>`;
+    const tipsEl = $('#wrTips');
+    if (tipsEl) tipsEl.innerHTML = (d.suggestions || []).map((t) => `<li>${esc(t)}</li>`).join('');
+
+    // AI 点评区（未配置密钥 / 调用失败只提示，不影响上面的数据版复盘）
+    const ai = r.ai;
+    const aiBtn = $('#wrAiBtn');
+    const aiTxt = $('#wrAiBtnText');
+    if (aiBtn) aiBtn.disabled = !!ai.busy;
+    if (aiTxt) aiTxt.textContent = ai.busy ? '生成中…' : (ai.reply ? '重新生成' : 'AI 点评');
+    const hint = $('#wrAiHint');
+    if (hint) hint.hidden = !!(ai.reply || ai.error);
+    const errEl = $('#wrAiErr');
+    if (errEl) {
+      if (ai.error) { errEl.hidden = false; errEl.textContent = '提示：' + ai.error; }
+      else { errEl.hidden = true; errEl.textContent = ''; }
+    }
+    const repEl = $('#wrAiReply');
+    if (repEl) {
+      if (ai.reply) {
+        repEl.hidden = false;
+        repEl.innerHTML = '<div class="wr-ai-reply-head">' + icon('spark') + '<span>AI 点评</span></div>' +
+          `<div class="wr-ai-reply-body">${mdToHtml(ai.reply)}</div>`;
+      } else {
+        repEl.hidden = true;
+        repEl.innerHTML = '';
+      }
+    }
+  }
+
+  function renderReviewKpis(d) {
+    const el = $('#wrKpis');
+    if (!el) return;
+    const cDelta = wrDeltaText(d.completed, d.prev.completed, ' 项');
+    const kDelta = wrDeltaText(d.created, d.prev.created, ' 项');
+    const mDelta = wrDeltaText(d.pomodoro.minutes, d.prev.pomodoroMinutes, ' 分钟');
+    const tiles = [
+      { key: 'done', label: '本周完成', value: d.completed, unit: '项', sub: cDelta.text, dir: cDelta.dir },
+      { key: 'rate', label: '到期完成率', value: `${d.due.rate}%`, unit: '',
+        sub: d.due.total ? `${d.due.done}/${d.due.total} 项到期任务` : '本周无到期任务', dir: 'flat' },
+      { key: 'created', label: '本周新增', value: d.created, unit: '项', sub: kDelta.text, dir: kDelta.dir },
+      { key: 'pending', label: '到期未完成', value: d.due.pending, unit: '项',
+        sub: d.due.pending > 0 ? '建议顺延或尽快处理' : (d.due.total ? '全部完成' : '本周无到期任务'),
+        dir: d.due.pending > 0 ? 'warn' : 'flat' },
+      { key: 'focus', label: '专注时长', value: d.pomodoro.minutes, unit: '分钟',
+        sub: `${d.pomodoro.count} 次番茄钟 · ${mDelta.text}`, dir: mDelta.dir }
+    ];
+    el.innerHTML = tiles.map((t) => `
+      <div class="wr-kpi" data-wr-kpi="${t.key}">
+        <span class="wr-kpi-label">${esc(t.label)}</span>
+        <div class="wr-kpi-value"><b>${esc(String(t.value))}</b>${t.unit ? `<i>${esc(t.unit)}</i>` : ''}</div>
+        <span class="wr-kpi-sub is-${t.dir || 'flat'}">${esc(t.sub)}</span>
+      </div>`).join('');
+  }
+
+  function renderReviewDaily(d) {
+    const box = $('#wrDaily');
+    if (!box) return;
+    const max = Math.max(1, ...d.daily.map((x) => x.completed));
+    const total = d.daily.reduce((a, x) => a + x.completed, 0);
+    setText('#wrDailySub', `共 ${total} 项`);
+    box.innerHTML = d.daily.map((x) => {
+      const h = x.completed ? Math.max(10, Math.round((x.completed / max) * 100)) : 0;
+      const isToday = x.date === d.week.today;
+      return `<div class="wr-bar-col${isToday ? ' is-today' : ''}" title="${esc(x.date)} ${esc(x.weekday)}：完成 ${x.completed} 项，专注 ${x.minutes} 分钟">
+        <span class="wr-bar-val">${x.completed || '·'}</span>
+        <div class="wr-bar-track"><i style="height:${h}%"></i></div>
+        <span class="wr-bar-day">${esc(x.weekday)}</span>
+        <span class="wr-bar-date">${esc(fmtMd(x.date))}</span>
+      </div>`;
+    }).join('');
+  }
+
+  function renderReviewCats(d) {
+    const el = $('#wrCats');
+    if (!el) return;
+    setText('#wrCatSub', d.categories.length ? `${d.categories.length} 个分类` : '');
+    if (!d.categories.length) {
+      el.innerHTML = '<p class="wr-empty">本周还没有完成的任务</p>';
+      return;
+    }
+    const max = d.categories[0].count || 1;
+    el.innerHTML = d.categories.map((c) => {
+      const color = safeColor(catColor(c.name));
+      return `<div class="wr-cat-row">
+        <span class="wr-cat-dot" style="background:${color}"></span>
+        <span class="wr-cat-name" title="${esc(c.name)}">${esc(c.name)}</span>
+        <div class="wr-cat-track"><i style="width:${Math.max(4, Math.round((c.count / max) * 100))}%;background:${color}"></i></div>
+        <span class="wr-cat-val">${c.count} 项 · ${c.share}%</span>
+      </div>`;
+    }).join('');
+  }
+
+  function renderReviewFocus(d) {
+    const el = $('#wrFocus');
+    if (!el) return;
+    const p = d.pomodoro;
+    setText('#wrFocusSub', d.prev.pomodoroMinutes ? `上周 ${d.prev.pomodoroMinutes} 分钟` : '按番茄钟记录统计');
+    if (!p.count) {
+      el.innerHTML = '<p class="wr-empty">本周还没有专注记录，去专注中心绑定任务开始一次番茄钟吧。</p>';
+      return;
+    }
+    const top = p.byTask.map((t) => `
+      <li class="wr-focus-item">
+        <span class="wr-focus-name" title="${esc(t.title)}">${esc(t.title)}</span>
+        <span class="wr-focus-min">${t.minutes} 分钟</span>
+      </li>`).join('');
+    el.innerHTML = `
+      <div class="wr-focus-big"><b>${p.minutes}</b><span>分钟</span></div>
+      <div class="wr-focus-meta">${p.count} 次番茄钟${d.prev.pomodoroMinutes ? ` · 上周 ${d.prev.pomodoroMinutes} 分钟` : ''}</div>
+      <ul class="wr-focus-list">${top}</ul>`;
+  }
+
+  function navigateReview(dir) {
+    const r = state.review;
+    if (!r.data || !r.data.week) return;
+    const anchor = dir === 'prev' ? r.data.week.prevAnchor : r.data.week.nextAnchor;
+    if (!anchor) return;
+    r.week = anchor;
+    loadWeeklyReview(true);
+  }
+
+  function backToCurrentWeek() {
+    state.review.week = todayStr();
+    loadWeeklyReview(true);
+  }
+
+  async function requestReviewAi() {
+    const r = state.review;
+    if (!r.data || r.ai.busy) return;
+    const week = r.data.week.start;
+    r.ai.busy = true;
+    r.ai.reply = '';
+    r.ai.error = '';
+    renderWeeklyReview();
+    try {
+      const json = await postJSON(API.reviewAi, { week });
+      if (r.data && r.data.week.start === week) r.ai.reply = json.reply || '';
+    } catch (err) {
+      if (r.data && r.data.week.start === week) r.ai.error = aiErrorText(err);
+    } finally {
+      r.ai.busy = false;
+      if (state.view === 'analytics') renderWeeklyReview();
+    }
+  }
+
   function renderAnalytics() {
+    loadWeeklyReview();
     renderDailyChart();
     renderWeeklyChart();
     renderCategoryStats();
@@ -3966,14 +4230,19 @@
     box.hidden = false;
     box.innerHTML =
       '<div class="plan-head"><b>待写入的任务（' + items.length + '）</b>' +
-      '<span class="plan-tip">取消勾选可跳过，标题可直接修改</span></div>' +
+      '<span class="plan-tip">取消勾选可跳过，标题可直接修改；补充说明仅作参考</span></div>' +
       '<ul class="plan-list">' +
       items.map((t, i) =>
         '<li class="plan-item' + (t.checked ? '' : ' off') + '" data-i="' + i + '">' +
         '<label class="plan-check"><input type="checkbox" data-plan-check="' + i + '"' +
         (t.checked ? ' checked' : '') + '></label>' +
+        '<div class="plan-main">' +
         '<input class="plan-title" data-plan-title="' + i + '" maxlength="120" value="' +
         esc(String(t.title || '')).replace(/"/g, '&quot;') + '">' +
+        (t.description
+          ? '<span class="plan-desc" title="' + esc(t.description) + '">补充：' + esc(t.description) + '</span>'
+          : '') +
+        '</div>' +
         '<span class="plan-meta">' +
         '<span class="plan-pri ' + priCls(t.priority) + '">' + esc(t.priority || '中') + '</span>' +
         '<span class="plan-due">' + (t.dueDate ? fmtDate(t.dueDate) : '无日期') + '</span>' +
@@ -4458,6 +4727,12 @@
       if (f) importBackup(f);
       e.target.value = '';
     });
+
+    // 每周复盘：上一周 / 下一周 / 回到本周 / AI 点评
+    $('#wrPrev')?.addEventListener('click', () => navigateReview('prev'));
+    $('#wrNext')?.addEventListener('click', () => navigateReview('next'));
+    $('#wrBackCur')?.addEventListener('click', backToCurrentWeek);
+    $('#wrAiBtn')?.addEventListener('click', requestReviewAi);
 
     // 窗口尺寸变化时重绘图表
     let rt = null;

@@ -174,6 +174,8 @@ POST   /api/pomodoro                记录一次专注（可带 taskId 绑定任
 GET    /api/pomodoro/stats          专注统计（含 daily.minutes、byTask 任务排行、byHour 24 小时分布、recent 最近记录）
 GET    /api/stats/heatmap           年度热力图
 GET    /api/stats/overview          概览统计
+GET    /api/review/weekly           每周复盘（周一到周日聚合 + 规则化小结；?week=YYYY-MM-DD 可看历史周）
+POST   /api/review/weekly/ai        每周复盘 AI 点评（可选，需 AI_API_KEY）
 GET    /api/export?format=json|csv  导出备份
 POST   /api/import                  导入备份（merge 判重）
 ```
@@ -192,12 +194,32 @@ POST   /api/import                  导入备份（merge 判重）
 
 相关测试：`node scripts/test-pomodoro-focus.js`（接口，20 项）、`node scripts/test-pomodoro-ui.js`（界面，37 项，需本机 Chrome）。
 
+### 每周复盘与 AI 批量创建任务（第 4 步）
+
+**每周复盘**（数据分析页顶部卡片，数据来自 `GET /api/review/weekly?week=YYYY-MM-DD`）：
+
+- **周期口径**：固定为「周一 00:00 ~ 周日 24:00」（按 `APP_TZ_OFFSET_MIN`，默认北京时间）；可点 ‹ › 查看上一周 / 下一周，未来日期自动收口到本周，非法参数回落今天。
+- **5 项指标**：本周完成（与上周对比）、到期完成率、本周新增、到期未完成、专注时长（次数 + 与上周对比）。
+- **三块面板**：每日完成柱状图（周一到周日、今日高亮）、完成分类分布、专注投入（总分钟数 + 按任务 Top 3）。
+- **文字小结与建议**：服务端按数据生成中文小结与 1~3 条下周建议，**不依赖 AI**，没有数据时也给出中性提示。
+- **AI 点评（可选）**：点「AI 点评」后由 `POST /api/review/weekly/ai` 把本周真实统计发给模型生成 150~250 字点评；未配置 `AI_API_KEY` 时返回 503 `NO_AI_KEY` 并只显示提示，不影响上面的数据版；切周会清空上一周点评。
+- **统计口径**：完成数优先取 `task_events`（重复任务每次打卡都留痕），缺该表时退回 `tasks.completed_at` 并返回 `degraded.task_events=true`；专注只统计 `mode=focus`；数据隔离沿用 `ownerScope`（普通用户只看自己，管理员 `?owner=all` 才汇总全部）。复用 `tasks / task_events / pomodoro_sessions`，**无需新增迁移**。
+
+**AI 批量创建任务**（AI 助手页「把需求拆成任务」，后端 `POST /api/ai/plan`）：
+
+- 在输入框写一句需求（如「帮我安排明天的六级复习」），点击按钮后由模型拆成 1~5 条任务（标题 / 优先级 / 截止日期 / 补充说明），返回前做 JSON 容错解析、标题去重与字段清洗。
+- 前端先展示**预览列表**：可取消勾选跳过、直接修改标题；补充说明以灰色小字展示（仅作参考，任务表暂无描述字段，不随任务写入）。
+- 点击「写入任务清单」后逐条调用 `POST /api/tasks`，**同标题已存在自动跳过**，完成后提示「已写入 X 条，跳过重复 Y 条」并跳到任务页。
+- 上游报错（密钥无效 / 余额不足 / 限流 / 超时 / 非 JSON 输出）均翻译成中文提示，不会产生脏数据。
+
+相关测试：`node scripts/test-weekly-review.js`（接口，57 项）、`node scripts/test-weekly-review-ui.js`（界面，57 项，需本机 Chrome；内含桩 AI 上游，覆盖周复盘渲染、周切换、AI 点评成功/失败/清空、AI 拆解→改标题→取消勾选→写入→去重与多宽度响应式）。
+
 ### AI 助手配置
 
 后端默认使用 DeepSeek（`deepseek-chat`）。**代码里不再有任何默认密钥**，
 必须在 Vercel 环境变量里设置 `AI_API_KEY`（或 `DEEPSEEK_API_KEY`），
 可选 `AI_MODEL`、`AI_API_BASE`。未配置时 `/api/ai/status` 返回
-`configured: false`，`/api/ai/chat` 返回 503 `NO_AI_KEY`，其它功能不受影响。
+`configured: false`，`/api/ai/chat`、`/api/ai/plan`、`/api/review/weekly/ai` 返回 503 `NO_AI_KEY`，其它功能不受影响（每周复盘的数据版与文字小结照常可用）。
 
 > 注意：密钥只放环境变量，不要写进代码、不要贴到聊天/截图、不要提交到仓库。
 

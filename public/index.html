@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#f4f6fb">
 <title>任务助手 V3.0</title>
 <link rel="icon" type="image/png" href="/task-icon.png">
-<link rel="stylesheet" href="styles.css?v=20261230-pom">
+<link rel="stylesheet" href="styles.css?v=20261231-review">
 <link rel="stylesheet" href="fitness.css">
 <link rel="stylesheet" href="buddy-space.css?v=20261230-realdata">
 </head>
@@ -552,6 +552,50 @@
 
     <!-- ========== 数据分析 ========== -->
     <section class="view" id="viewAnalytics" hidden>
+      <!-- 每周复盘（第 4 步新增）：数据全部来自服务端 /api/review/weekly，按周一到周日聚合 -->
+      <div class="card wr-card" id="wrCard">
+        <div class="card-head wr-head">
+          <div class="wr-head-left">
+            <h3>每周复盘</h3>
+            <span class="wr-range" id="wrRange">加载中…</span>
+            <span class="wr-badge" id="wrBadge" hidden>本周</span>
+          </div>
+          <div class="wr-nav">
+            <button class="icon-btn wr-nav-btn" id="wrPrev" type="button" aria-label="上一周" title="上一周"><svg class="icon"><use href="#i-left"/></svg></button>
+            <button class="wr-cur-btn" id="wrBackCur" type="button" hidden>回到本周</button>
+            <button class="icon-btn wr-nav-btn" id="wrNext" type="button" aria-label="下一周" title="下一周"><svg class="icon"><use href="#i-right"/></svg></button>
+          </div>
+        </div>
+        <div class="wr-banner" id="wrBanner" hidden></div>
+        <div class="wr-body" id="wrBody" hidden>
+          <div class="wr-kpis" id="wrKpis"></div>
+          <div class="wr-panels">
+            <div class="wr-panel wr-panel-daily">
+              <div class="wr-panel-head"><h4>每日完成</h4><span class="wr-panel-sub" id="wrDailySub"></span></div>
+              <div class="wr-bars" id="wrDaily"></div>
+            </div>
+            <div class="wr-panel">
+              <div class="wr-panel-head"><h4>完成分类分布</h4><span class="wr-panel-sub" id="wrCatSub"></span></div>
+              <div class="wr-cats" id="wrCats"></div>
+            </div>
+            <div class="wr-panel">
+              <div class="wr-panel-head"><h4>专注投入</h4><span class="wr-panel-sub" id="wrFocusSub"></span></div>
+              <div class="wr-focus" id="wrFocus"></div>
+            </div>
+          </div>
+          <div class="wr-summary" id="wrSummary"></div>
+          <div class="wr-tips-box">
+            <span class="wr-tips-title">下周建议</span>
+            <ul class="wr-tips" id="wrTips"></ul>
+          </div>
+          <div class="wr-ai-row">
+            <button class="btn-secondary wr-ai-btn" id="wrAiBtn" type="button"><svg class="icon"><use href="#i-spark"/></svg><span id="wrAiBtnText">AI 点评</span></button>
+            <span class="wr-ai-hint" id="wrAiHint">让 AI 根据本周数据写一段复盘点评（需服务端配置 AI_API_KEY）</span>
+          </div>
+          <div class="wr-ai-err" id="wrAiErr" hidden></div>
+          <div class="wr-ai-reply" id="wrAiReply" hidden></div>
+        </div>
+      </div>
       <div class="analytics-grid">
         <div class="card">
           <div class="card-head"><h3>每日完成情况（近 30 天）</h3><span class="card-sub" id="dailySub"></span></div>
@@ -1127,6 +1171,6 @@
   <script src="vendor/supabase.js"></script>
   <script src="buddy-space.js?v=20261230-realdata"></script>
   <script src="/auth-ui.js"></script>
-  <script src="app.js?v=20261230-pom"></script>
+  <script src="app.js?v=20261231-review"></script>
 </body>
 </html>

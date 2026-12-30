@@ -1665,6 +1665,433 @@ app.get('/api/stats/overview', wrap(async (req, res) => {
 }));
 
 // ============================================================
+// 每周复盘（第 4 步新增）
+//   GET  /api/review/weekly?week=YYYY-MM-DD   周一到周日聚合 + 规则化小结
+//   POST /api/review/weekly/ai  { week }      可选 AI 点评（需 AI_API_KEY，未配置时 503 NO_AI_KEY）
+//   · 不新增数据表：复用 tasks / task_events / pomodoro_sessions
+//   · 周口径固定为「周一 00:00 ~ 周日 24:00」（APP_TZ_OFFSET_MIN，默认北京时间）
+//   · 数据范围沿用 ownerScope：普通用户只看自己，管理员 ?owner=all 才汇总全部
+// ============================================================
+const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+// 取 anchor 所在自然周（周一 ~ 周日）；anchor 不合法时回落到今天
+function weekRangeOf(anchor) {
+  const a = isDate(anchor) ? anchor : todayStr();
+  const [y, m, d] = a.split('-').map(Number);
+  const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0=周日
+  const back = (dow + 6) % 7;                              // 周一为 0
+  const start = addDays(a, -back);
+  const end = addDays(start, 6);
+  return {
+    anchor: a,
+    start,
+    end,
+    fromIso: new Date(`${start}T00:00:00${tzSuffix()}`).toISOString(),
+    toIso: new Date(`${addDays(end, 1)}T00:00:00${tzSuffix()}`).toISOString()
+  };
+}
+
+const msOf = (iso) => {
+  const t = new Date(iso).getTime();
+  return isNaN(t) ? NaN : t;
+};
+
+// 规则化文字小结 + 下周建议（不依赖 AI，没有数据时也给出中性提示）
+function buildReviewNarrative(s) {
+  const hasAny = s.completed > 0 || s.created > 0 || s.due.total > 0 || s.pomodoro.minutes > 0;
+  if (!hasAny) {
+    return {
+      summary: '这一周还没有留下记录：没有新增或完成的任务，也没有专注记录。',
+      suggestions: [
+        '可以先把 1~2 个下周想做的事写成任务，并给一个明确的截止日期。',
+        '想集中精力时，可以打开专注中心，选一个任务开始一次 25 分钟番茄钟。'
+      ]
+    };
+  }
+
+  const diff = s.completed - s.prev.completed;
+  const parts = [];
+  let p1 = `本周共完成 ${s.completed} 项任务`;
+  if (s.completed > 0 || s.prev.completed > 0) {
+    if (diff > 0) p1 += `，比上周多 ${diff} 项`;
+    else if (diff < 0) p1 += `，比上周少 ${Math.abs(diff)} 项`;
+    else p1 += '，与上周持平';
+  }
+  p1 += '。';
+  parts.push(p1);
+
+  if (s.due.total > 0) {
+    parts.push(`本周到期任务 ${s.due.total} 项，完成 ${s.due.done} 项，完成率 ${s.due.rate}%` +
+      (s.due.pending > 0 ? `，还有 ${s.due.pending} 项未完成。` : '，全部按时收尾。'));
+  } else if (s.created > 0) {
+    parts.push(`本周新增 ${s.created} 项任务，暂无在本周到期的任务。`);
+  }
+
+  if (s.pomodoro.minutes > 0) {
+    parts.push(`累计专注 ${s.pomodoro.minutes} 分钟（${s.pomodoro.count} 次番茄钟）。`);
+  } else {
+    parts.push('本周还没有专注记录。');
+  }
+
+  const best = s.daily.filter((d) => d.completed > 0).sort((a, b) => b.completed - a.completed)[0];
+  if (best) parts.push(`完成最多的是${best.weekday}（${best.completed} 项）。`);
+  if (s.completed > 0 && s.categories.length) {
+    const top = s.categories[0];
+    parts.push(`完成的任务里「${top.name}」最多，占 ${top.share}%。`);
+  }
+
+  const tips = [];
+  if (s.due.pending > 0) {
+    tips.push(`本周还有 ${s.due.pending} 项到期的任务没完成，挑 1~2 项最重要的顺延到下周，其余的可以删掉或降优先级。`);
+  }
+  if (s.completed === 0 && s.due.total > 0) {
+    tips.push('本周没有任务被完成，下周可以先从最小的那一步开始，给自己一个容易达成的起点。');
+  }
+  if (s.pomodoro.minutes === 0 && s.completed > 0) {
+    tips.push('本周完成了任务但没有专注记录，下次可以试试用番茄钟绑定任务，把专注时长也记下来。');
+  }
+  if (s.completed > 0 && s.prev.completed > 0 && diff < 0) {
+    tips.push(`完成数比上周少了 ${Math.abs(diff)} 项，可以检查是不是任务排得太满，下周按每天 2~3 项来安排。`);
+  }
+  if (s.completed >= 5 && s.due.pending === 0) {
+    tips.push('这周节奏不错，下周可以挑一个分类重点推进，或挑战一个需要更长时间的任务。');
+  }
+  if (!tips.length) {
+    tips.push('保持当前节奏，下周可以给重要任务预留固定的专注时段。');
+  }
+
+  return { summary: parts.join(''), suggestions: tips.slice(0, 3) };
+}
+
+async function buildWeeklyReview(req, weekOverride) {
+  const caps = await detectCapabilities();
+  const doneCol = await detectDoneColumn();
+  const ctx = await ownerScope(req);
+  const today = todayStr();
+
+  // 不能查看未来的周：未来日期一律收口到今天
+  const rawAnchor = isDate(weekOverride) ? weekOverride
+    : (isDate(req && req.query && req.query.week) ? req.query.week : today);
+  const anchor = rawAnchor > today ? today : rawAnchor;
+
+  const cur = weekRangeOf(anchor);
+  const prev = weekRangeOf(addDays(cur.start, -1));
+
+  const curFrom = msOf(cur.fromIso), curTo = msOf(cur.toIso);
+  const prevFrom = msOf(prev.fromIso);
+
+  // 1) 任务（当前数据范围）
+  let tq = supabase.from('tasks').select('*');
+  tq = scopeQuery(tq, ctx, caps, 'tasks');
+  const { data: taskRows, error: tErr } = await tq;
+  if (tErr) return { error: tErr };
+
+  const tasks = taskRows || [];
+  const taskMap = new Map(tasks.map((t) => [String(t.id), t]));
+  const isDone = (t) => (t.completed !== undefined ? !!t.completed : !!t[doneCol]);
+
+  // 2) 完成记录：优先 task_events（重复任务每次打卡都有记录），缺表时退回 tasks.completed_at
+  let allCompletions = [];
+  const usedEvents = !!caps.tables.task_events;
+  if (usedEvents) {
+    let eq = supabase.from('task_events')
+      .select('id, task_id, type, created_at')
+      .eq('type', 'completed')
+      .gte('created_at', prev.fromIso)
+      .lt('created_at', cur.toIso);
+    eq = scopeQuery(eq, ctx, caps, 'task_events');
+    const { data: evs, error: eErr } = await eq;
+    if (eErr) return { error: eErr };
+    allCompletions = (evs || []).map((e) => {
+      const t = taskMap.get(String(e.task_id));
+      return {
+        at: e.created_at,
+        taskId: e.task_id,
+        title: t ? (t.title || '') : ('任务 #' + e.task_id),
+        category: (t && t.category) || '未分类'
+      };
+    });
+  } else {
+    allCompletions = tasks
+      .filter((t) => isDone(t) && t.completed_at)
+      .map((t) => ({
+        at: t.completed_at,
+        taskId: t.id,
+        title: t.title || '',
+        category: t.category || '未分类'
+      }));
+  }
+  const inRange = (iso, from, to) => {
+    const t = msOf(iso);
+    return !isNaN(t) && t >= from && t < to;
+  };
+  const curComps = allCompletions.filter((c) => inRange(c.at, curFrom, curTo));
+  const prevComps = allCompletions.filter((c) => inRange(c.at, prevFrom, curFrom));
+
+  // 3) 新增任务
+  const curCreated = tasks.filter((t) => inRange(t.created_at, curFrom, curTo)).length;
+  const prevCreated = tasks.filter((t) => inRange(t.created_at, prevFrom, curFrom)).length;
+
+  // 4) 到期任务：due_date 落在周一~周日之间
+  const dueStatsOf = (range) => {
+    const list = tasks.filter((t) => t.due_date && t.due_date >= range.start && t.due_date <= range.end);
+    const done = list.filter(isDone).length;
+    return {
+      total: list.length,
+      done,
+      pending: list.length - done,
+      rate: list.length ? Math.round((done / list.length) * 100) : 0
+    };
+  };
+  const due = dueStatsOf(cur);
+  const prevDue = dueStatsOf(prev);
+
+  // 5) 专注记录（只统计 mode=focus）
+  let focusRows = [];
+  if (caps.tables.pomodoro_sessions) {
+    let pq = supabase.from('pomodoro_sessions')
+      .select('mode, duration_min, task_id, finished_at')
+      .eq('mode', 'focus')
+      .gte('finished_at', prev.fromIso)
+      .lt('finished_at', cur.toIso);
+    pq = scopeQuery(pq, ctx, caps, 'pomodoro_sessions');
+    const { data: pRows, error: pErr } = await pq;
+    if (pErr) return { error: pErr };
+    focusRows = pRows || [];
+  }
+  const curFocus = focusRows.filter((p) => inRange(p.finished_at, curFrom, curTo));
+  const prevFocus = focusRows.filter((p) => inRange(p.finished_at, prevFrom, curFrom));
+  const minutesOf = (p) => Number(p.duration_min) || 0;
+  const curMinutes = curFocus.reduce((a, p) => a + minutesOf(p), 0);
+  const prevMinutes = prevFocus.reduce((a, p) => a + minutesOf(p), 0);
+
+  // 6) 每日趋势（周一到周日 7 天，缺数据的日期补 0）
+  const daily = [];
+  for (let i = 0; i < 7; i++) {
+    const date = addDays(cur.start, i);
+    const [y, m, d] = date.split('-').map(Number);
+    daily.push({
+      date,
+      weekday: WEEKDAY_CN[new Date(Date.UTC(y, m - 1, d)).getUTCDay()],
+      completed: 0,
+      minutes: 0
+    });
+  }
+  const dayMap = new Map(daily.map((d) => [d.date, d]));
+  curComps.forEach((c) => {
+    const o = dayMap.get(dayKeyOf(c.at));
+    if (o) o.completed += 1;
+  });
+  curFocus.forEach((p) => {
+    const o = dayMap.get(dayKeyOf(p.finished_at));
+    if (o) o.minutes += minutesOf(p);
+  });
+
+  // 7) 完成任务的分类分布
+  const catCount = new Map();
+  curComps.forEach((c) => catCount.set(c.category, (catCount.get(c.category) || 0) + 1));
+  const categories = Array.from(catCount.entries())
+    .map(([name, count]) => ({
+      name,
+      count,
+      share: curComps.length ? Math.round((count / curComps.length) * 100) : 0
+    }))
+    .sort((a, b) => (b.count - a.count) || a.name.localeCompare(b.name, 'zh'));
+
+  // 8) 本周专注按任务排行（Top 3）
+  const pomMap = new Map();
+  curFocus.forEach((p) => {
+    const id = p.task_id == null ? null : String(p.task_id);
+    const key = id == null ? 'none' : id;
+    let o = pomMap.get(key);
+    if (!o) {
+      const t = id == null ? null : taskMap.get(id);
+      o = {
+        taskId: p.task_id == null ? null : p.task_id,
+        title: id == null ? '未绑定任务' : (t ? (t.title || '') : '已删除任务'),
+        minutes: 0,
+        count: 0
+      };
+      pomMap.set(key, o);
+    }
+    o.minutes += minutesOf(p);
+    o.count += 1;
+  });
+  const pomByTask = Array.from(pomMap.values())
+    .sort((a, b) => (b.minutes - a.minutes) || (b.count - a.count))
+    .slice(0, 3);
+
+  // 9) 最近完成的几条任务（便于展示与 AI 参考）
+  const recentDone = curComps
+    .slice()
+    .sort((a, b) => msOf(b.at) - msOf(a.at))
+    .slice(0, 5)
+    .map((c) => ({
+      taskId: c.taskId,
+      title: c.title || ('任务 #' + c.taskId),
+      category: c.category,
+      date: dayKeyOf(c.at)
+    }));
+
+  const isCurrent = today >= cur.start && today <= cur.end;
+  const nextAnchor = addDays(cur.start, 7);
+  const hasNext = nextAnchor <= today;
+
+  const narrative = buildReviewNarrative({
+    completed: curComps.length,
+    created: curCreated,
+    due,
+    pomodoro: { minutes: curMinutes, count: curFocus.length },
+    categories,
+    daily,
+    prev: { completed: prevComps.length }
+  });
+
+  return {
+    data: {
+      week: {
+        start: cur.start,
+        end: cur.end,
+        anchor: cur.anchor,
+        isCurrent,
+        prevAnchor: addDays(cur.start, -1),
+        nextAnchor: hasNext ? nextAnchor : null,
+        today
+      },
+      completed: curComps.length,
+      created: curCreated,
+      due,
+      pomodoro: {
+        count: curFocus.length,
+        minutes: curMinutes,
+        byTask: pomByTask
+      },
+      prev: {
+        completed: prevComps.length,
+        created: prevCreated,
+        due: prevDue,
+        pomodoroMinutes: prevMinutes,
+        pomodoroCount: prevFocus.length
+      },
+      daily,
+      categories,
+      recentDone,
+      summary: narrative.summary,
+      suggestions: narrative.suggestions,
+      countMode: usedEvents ? 'events' : 'completed_at',
+      degraded: {
+        task_events: !caps.tables.task_events,
+        pomodoro: !caps.tables.pomodoro_sessions
+      }
+    }
+  };
+}
+
+app.get('/api/review/weekly', wrap(async (req, res) => {
+  const out = await buildWeeklyReview(req);
+  if (out.error) return fail(res, 500, 'DB_ERROR', out.error.message);
+  res.json({ success: true, data: out.data });
+}));
+
+// 统一的对话调用（只给周复盘 AI 点评使用，不改动既有 /api/ai/chat 与 /api/ai/plan）
+async function callAiChat({ sys, user, temperature = 0.5, maxTokens = 600, tag = 'ai' }) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), AI_TIMEOUT_MS);
+  try {
+    const r = await fetch(`${AI_API_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${AI_API_KEY}`
+      },
+      body: JSON.stringify({
+        model: AI_MODEL,
+        messages: [
+          { role: 'system', content: sys },
+          { role: 'user', content: user }
+        ],
+        temperature,
+        max_tokens: maxTokens
+      }),
+      signal: ctrl.signal
+    });
+
+    const text = await r.text();
+    if (!r.ok) {
+      console.error(`[${tag}] 上游 ${r.status}:`, redact(text).slice(0, 200));
+      if (r.status === 401 || r.status === 403) {
+        markAiBad('AI_AUTH_FAILED', `API Key 无效或已过期（HTTP ${r.status}）`);
+        return { ok: false, status: 502, code: 'AI_AUTH_FAILED', message: 'AI 服务鉴权失败，请管理员检查 AI_API_KEY', extra: { upstreamStatus: r.status } };
+      }
+      if (r.status === 402) {
+        markAiBad('AI_QUOTA', 'AI 账户余额不足（HTTP 402）');
+        return { ok: false, status: 502, code: 'AI_QUOTA', message: 'AI 服务账户余额不足，请管理员充值后重试', extra: { upstreamStatus: 402 } };
+      }
+      if (r.status === 429) {
+        markAiBad('AI_RATE_LIMIT', '请求过于频繁（HTTP 429）');
+        return { ok: false, status: 502, code: 'AI_RATE_LIMIT', message: 'AI 服务限流，请稍后再试', extra: { upstreamStatus: 429 } };
+      }
+      markAiBad('AI_UPSTREAM_ERROR', `AI 服务返回 HTTP ${r.status}`);
+      return { ok: false, status: 502, code: 'AI_UPSTREAM_ERROR', message: `调用 AI 接口失败（HTTP ${r.status}）`, extra: { upstreamStatus: r.status } };
+    }
+
+    const json = JSON.parse(text);
+    const reply = json.choices && json.choices[0] && json.choices[0].message
+      ? json.choices[0].message.content
+      : '';
+    markAiOk();
+    return { ok: true, reply: String(reply || '').trim() };
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      console.error(`[${tag}] 请求超时（${AI_TIMEOUT_MS}ms）`);
+      markAiBad('AI_TIMEOUT', `AI 服务响应超时（${Math.round(AI_TIMEOUT_MS / 1000)} 秒）`);
+      return { ok: false, status: 504, code: 'AI_TIMEOUT', message: `AI 服务响应超时（${Math.round(AI_TIMEOUT_MS / 1000)} 秒），请稍后重试` };
+    }
+    console.error(`[${tag}] 请求失败：`, redact(err.message).slice(0, 200));
+    markAiBad('AI_NETWORK_ERROR', '无法连接 AI 服务，请检查服务器网络');
+    return { ok: false, status: 502, code: 'AI_NETWORK_ERROR', message: '无法连接 AI 服务，请检查服务器网络' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.post('/api/review/weekly/ai', wrap(async (req, res) => {
+  if (!AI_READY) {
+    return fail(res, 503, 'NO_AI_KEY', '服务端未配置 AI_API_KEY，AI 点评暂不可用', { configured: false });
+  }
+  const weekParam = (req.body && req.body.week) || '';
+  const out = await buildWeeklyReview(req, isDate(weekParam) ? weekParam : '');
+  if (out.error) return fail(res, 500, 'DB_ERROR', out.error.message);
+
+  const d = out.data;
+  const facts = [
+    `周期：${d.week.start} 至 ${d.week.end}（周一到周日，${d.week.isCurrent ? '本周进行中' : '历史周'}）`,
+    `本周完成 ${d.completed} 项任务（上周 ${d.prev.completed} 项）；本周新增 ${d.created} 项`,
+    `本周到期任务 ${d.due.total} 项，完成 ${d.due.done} 项，完成率 ${d.due.rate}%（上周 ${d.prev.due.rate}%）`,
+    `本周专注 ${d.pomodoro.minutes} 分钟 / ${d.pomodoro.count} 次番茄钟（上周 ${d.prev.pomodoroMinutes} 分钟）`,
+    '每日完成：' + d.daily.map((x) => `${x.weekday}${x.completed}项/${x.minutes}分钟`).join('，'),
+    d.categories.length
+      ? '完成分类：' + d.categories.map((c) => `${c.name}${c.count}项(${c.share}%)`).join('、')
+      : '完成分类：暂无',
+    d.pomodoro.byTask.length
+      ? '专注投入排行：' + d.pomodoro.byTask.map((t) => `${t.title}${t.minutes}分钟`).join('、')
+      : '专注投入排行：暂无'
+  ].join('\n');
+
+  const sys = [
+    '你是学习与任务管理教练。请根据用户这一周的任务与专注数据，写一段简短的中文复盘点评。',
+    '要求：先用一句话概括本周表现，再肯定 1 个做得好的地方，指出 1 个最值得改进的地方，最后给 2 条具体、可执行的下周建议。',
+    '语气鼓励、具体，不写空话；总字数控制在 150~250 字；只使用给定数据，不要编造数字；直接输出正文，不要 JSON、不要标题。'
+  ].join('\n');
+
+  const r = await callAiChat({ sys, user: facts, temperature: 0.5, maxTokens: 500, tag: 'review-ai' });
+  if (!r.ok) return fail(res, r.status, r.code, r.message, r.extra);
+  if (!r.reply) return fail(res, 502, 'AI_EMPTY', 'AI 这次没有返回内容，请稍后再试');
+
+  res.json({ success: true, reply: r.reply, model: AI_MODEL, week: d.week.start });
+}));
+
+// ============================================================
 // 数据备份：导出 JSON / CSV
 // ============================================================
 app.get('/api/export', wrap(async (req, res) => {

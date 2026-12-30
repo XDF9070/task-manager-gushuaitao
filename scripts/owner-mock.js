@@ -19,6 +19,8 @@ const crypto = require('crypto');
 const PORT = Number(process.env.MOCK_PORT || 3311);
 // 测试开关：模拟尚未执行 migration-v11-buddy-space.sql（伴学空间表不存在）
 let HIDE_BUDDY = process.env.MOCK_HIDE_BUDDY === '1';
+// 测试开关：模拟尚未执行 migration-v3.sql（没有 task_events 表，周复盘退回 completed_at 统计）
+let HIDE_EVENTS = process.env.MOCK_HIDE_EVENTS === '1';
 
 const U = {
   admin: '11111111-1111-4111-8111-111111111111',
@@ -313,7 +315,7 @@ function handleRest(req, res, table, params) {
       body = txt ? JSON.parse(txt) : null;
     } catch (_) { body = null; }
 
-    if (!TABLES[table] || (HIDE_BUDDY && String(table).indexOf('buddy_') === 0)) {
+    if (!TABLES[table] || (HIDE_BUDDY && String(table).indexOf('buddy_') === 0) || (HIDE_EVENTS && table === 'task_events')) {
       return pgErr(res, 404, 'PGRST205', `Could not find the table 'public.${table}' in the schema cache`);
     }
 
@@ -503,11 +505,15 @@ const server = http.createServer((req, res) => {
   const p = decodeURIComponent(u.pathname);
 
   if (p === '/__dump' && req.method === 'GET') {
-    return sendJSON(res, { db: DB, storageKeys: Array.from(STORAGE.keys()), users: U, hideBuddy: HIDE_BUDDY });
+    return sendJSON(res, { db: DB, storageKeys: Array.from(STORAGE.keys()), users: U, hideBuddy: HIDE_BUDDY, hideEvents: HIDE_EVENTS });
   }
   if (p === '/__hide-buddy' && req.method === 'POST') {
     HIDE_BUDDY = u.searchParams.get('on') === '1';
     return sendJSON(res, { ok: true, hideBuddy: HIDE_BUDDY });
+  }
+  if (p === '/__hide-events' && req.method === 'POST') {
+    HIDE_EVENTS = u.searchParams.get('on') === '1';
+    return sendJSON(res, { ok: true, hideEvents: HIDE_EVENTS });
   }
   if (p.startsWith('/rest/v1/')) {
     const table = p.replace('/rest/v1/', '').split('/')[0];
