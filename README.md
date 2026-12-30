@@ -235,7 +235,7 @@ POST   /api/import                  导入备份（merge 判重）
 
 - **云自习室**：基于 Supabase Realtime Presence 的真实同桌计时。需要服务端配置 `SUPABASE_ANON_KEY`（publishable 公共密钥），前端使用本地 `public/vendor/supabase.js`，不依赖 CDN；未登录 / 未配置密钥 / 连接失败时自动降级为本地单人计时并后台自动重连；专注中刷新页面会自动回到原房间且计时不清零。
 - **学习晒图**：标题 + 标签 + 可选图片，点赞、评论、删除都写入 Supabase 新表 `buddy_posts / buddy_post_likes / buddy_post_comments`；图片上传前在浏览器压缩（最长边 1280px、≤ 2 MB），存私有 Storage 桶 `buddy`，页面只使用服务端签发的短时 signed URL。
-- **树洞对讲机**：写入 `buddy_vents`，默认匿名（不填昵称统一显示「匿名同学」，不会使用登录姓名），支持标签筛选与删除自己的内容。
+- **树洞对讲机**：写入 `buddy_vents`，默认匿名（不填昵称统一显示「匿名同学」，不会使用登录姓名），支持标签筛选与删除自己的内容。心情标签共 16 个（焦虑、求助、打气、日常、开心、难过、疲惫、迷茫、吐槽、感谢、平静、充实、期待、孤独、无聊、崩溃），前后端同一份白名单，非法标签自动兜底为「日常」，每个标签有独立配色（浅色 / 深色两套）。
 
 **上线前必做一次**：在 Supabase → SQL Editor 执行 `supabase/migration-v11-buddy-space.sql`（可重复执行，只新建 4 张表与私有桶 `buddy`，不改动任何既有表）。未执行时页面会提示迁移文件名并显示空态，不影响任务 / 番茄钟 / 健身 / 云自习室等其它功能。
 
@@ -253,7 +253,7 @@ POST   /api/buddy/vents                  投递树洞（默认匿名）
 DELETE /api/buddy/vents/:id              删除树洞（作者本人或管理员）
 ```
 
-相关测试：`node scripts/test-buddy-api.js`（接口，44 项）、`node scripts/test-buddy-space-ui.js`（界面，127 项，需本机 Chrome）。
+相关测试：`node scripts/test-buddy-api.js`（接口，46 项）、`node scripts/test-buddy-space-ui.js`（界面，128 项，需本机 Chrome）。
 
 ### 自动化测试
 

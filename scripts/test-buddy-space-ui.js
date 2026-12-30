@@ -1285,6 +1285,7 @@ async function main() {
         vents: items.length,
         chips: [...panel.querySelectorAll('.bs-chip')].map(c => c.textContent.replace(/\\s+/g, ' ').trim()),
         activeChip: panel.querySelector('.bs-chip.is-active') ? panel.querySelector('.bs-chip.is-active').dataset.tag : '',
+        tagOptions: [...document.querySelectorAll('#bsVentTag option')].map(o => o.textContent.trim()),
         firstText: first ? first.querySelector('.bs-vent-text').textContent.trim() : '',
         firstDel: first ? !!first.querySelector('.bs-vent-del') : false,
         delCount: panel.querySelectorAll('.bs-vent-del').length,
@@ -1296,10 +1297,14 @@ async function main() {
     check('切到树洞对讲机 Tab：从 Supabase 读取 3 条种子树洞，仅本人的内容有删除按钮',
       radio.hidden === false && radio.vents === 3 && radio.firstText.indexOf('课程设计开题') >= 0 &&
       radio.firstDel === false && radio.delCount === 1 && radio.tabCount === '3', radio);
-    check('标签筛选为 全部/焦虑/求助/打气/日常 且计数来自真实数据（3/1/0/1/1）',
-      radio.chips.length === 5 && radio.chips[0] === '全部3' && radio.chips[1] === '焦虑1' &&
+    check('标签筛选为 全部 + 16 个标签 且计数来自真实数据（3/1/0/1/1/其余均为 0）',
+      radio.chips.length === 17 && radio.chips[0] === '全部3' && radio.chips[1] === '焦虑1' &&
       radio.chips[2] === '求助0' && radio.chips[3] === '打气1' && radio.chips[4] === '日常1' &&
+      radio.chips.slice(5).every(c => c.endsWith('0')) &&
+      radio.chips[5] === '开心0' && radio.chips[10] === '感谢0' && radio.chips[16] === '崩溃0' &&
       radio.activeChip === '全部', radio.chips);
+    check('投递下拉框包含 16 个标签（含新增 开心/难过/疲惫/迷茫/吐槽/感谢/平静/充实/期待/孤独/无聊/崩溃）',
+      radio.tagOptions.length === 16 && radio.tagOptions.join(',') === '焦虑,求助,打气,日常,开心,难过,疲惫,迷茫,吐槽,感谢,平静,充实,期待,孤独,无聊,崩溃', radio.tagOptions);
     check('树洞横幅显示已同步与真实条数',
       radio.bannerState === 'ok' && radio.bannerText.indexOf('树洞已同步') >= 0 &&
       radio.bannerText.indexOf('共 3 条') >= 0, radio.bannerText);
@@ -1344,7 +1349,7 @@ async function main() {
       const textEl = document.getElementById('bsVentText');
       textEl.value = '今天高数作业终于写完了，来树洞打个卡！';
       textEl.dispatchEvent(new Event('input', { bubbles: true }));
-      document.getElementById('bsVentTag').value = '打气';
+      document.getElementById('bsVentTag').value = '开心';
       document.getElementById('bsVentNick').value = '帅涛';
       const countBefore = document.getElementById('bsVentCount').textContent.trim();
       document.getElementById('bsVentForm').querySelector('button[type="submit"]').click();
@@ -1376,12 +1381,12 @@ async function main() {
     })()`);
     check('投递后写入数据库并回到「全部」置顶新吐槽（3 → 4），清空输入并提示成功',
       added.ok === true && added.n === 4 && added.active === '全部' && added.firstNew === true &&
-      added.firstName === '帅涛' && added.firstTag === '打气' && added.firstTime === '刚刚' &&
+      added.firstName === '帅涛' && added.firstTag === '开心' && added.firstTime === '刚刚' &&
       added.firstText === '今天高数作业终于写完了，来树洞打个卡！' && added.firstMine === true &&
       added.textValue === '' && added.nickValue === '' && added.msgHidden === false &&
       added.msg.indexOf('已投递') >= 0, added);
-    check('标签计数 / Tab 计数 / 横幅同步更新（全部4 / 打气2 / 字数 19）',
-      added.chips[0] === '全部4' && added.chips[3] === '打气2' && added.countBefore === '19 / 140' &&
+    check('标签计数 / Tab 计数 / 横幅同步更新（全部4 / 开心1 / 打气1 / 字数 19）',
+      added.chips[0] === '全部4' && added.chips[5] === '开心1' && added.chips[3] === '打气1' && added.countBefore === '19 / 140' &&
       added.tabCount === '4' && added.bannerText.indexOf('共 4 条') >= 0,
       { chips: added.chips, countBefore: added.countBefore, tabCount: added.tabCount, bannerText: added.bannerText });
     await shot('05-radio-added-1366.png');

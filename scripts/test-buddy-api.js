@@ -259,6 +259,18 @@ async function main() {
     const v2 = await api('POST', '/api/buddy/vents', zhang, { text: '标签不对也要兜底', tag: '乱写', nick: '<i>坏昵称</i>' });
     check('非法标签兜底「日常」，昵称按纯文本原样保存（由前端安全渲染）',
       v2.status === 201 && v2.json.data.tag === '日常' && v2.json.data.name === '<i>坏昵称</i>', v2.json);
+    await sleep(1600);
+    const v3 = await api('POST', '/api/buddy/vents', zhang, { text: '今天心情不错，来树洞记录一下。', tag: '开心' });
+    check('新增心情标签「开心」可正常投递并原样保存',
+      v3.status === 201 && v3.json.data.tag === '开心' && v3.json.data.name === '匿名同学' && v3.json.data.mine === true, v3.json);
+    const v4tags = ['难过', '疲惫', '迷茫', '吐槽', '感谢', '平静', '充实', '期待', '孤独', '无聊', '崩溃'];
+    let allNewTagsOk = true;
+    for (let i = 0; i < v4tags.length; i++) {
+      await sleep(1600);
+      const r = await api('POST', '/api/buddy/vents', li, { text: '测试新标签' + v4tags[i], tag: v4tags[i] });
+      if (r.status !== 201 || !r.json.data || r.json.data.tag !== v4tags[i]) { allNewTagsOk = false; break; }
+    }
+    check('其余新增标签（难过/疲惫/迷茫/吐槽/感谢/平静/充实/期待/孤独/无聊/崩溃）均可正常投递，不再被兜底成「日常」', allNewTagsOk, v4tags);
 
     // ---------- 7. 删除权限与级联 ----------
     console.log('\n[7] DELETE 权限 / 级联清理');

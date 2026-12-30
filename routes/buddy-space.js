@@ -42,7 +42,7 @@ const MIGRATION_FILE = 'supabase/migration-v11-buddy-space.sql';
 
 const TABLES = ['buddy_posts', 'buddy_post_likes', 'buddy_post_comments', 'buddy_vents'];
 const POST_TAGS = ['高等数学', '四六级', '数据结构', '自习打卡', '日常记录'];
-const VENT_TAGS = ['焦虑', '求助', '打气', '日常'];
+const VENT_TAGS = ['焦虑', '求助', '打气', '日常', '开心', '难过', '疲惫', '迷茫', '吐槽', '感谢', '平静', '充实', '期待', '孤独', '无聊', '崩溃'];
 const POST_TONE = {
   '高等数学': 'math',
   '四六级': 'english',

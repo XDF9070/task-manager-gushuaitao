@@ -942,6 +942,31 @@
 .bs-vent-tag[data-vtag="cheer"] { background: var(--success-soft); color: var(--success); }
 [data-theme="dark"] .bs-vent-tag[data-vtag="anxious"] { color: var(--warning); }
 [data-theme="dark"] .bs-vent-tag[data-vtag="help"] { color: #8fb2ff; }
+/* 更多心情标签：开心 / 难过 / 疲惫 / 迷茫 / 吐槽 / 感谢 */
+.bs-vent-tag[data-vtag="happy"] { background: rgba(250, 204, 21, 0.18); color: #a57300; }
+.bs-vent-tag[data-vtag="sad"] { background: rgba(96, 125, 210, 0.16); color: #46578f; }
+.bs-vent-tag[data-vtag="tired"] { background: rgba(150, 110, 230, 0.16); color: #6a4cad; }
+.bs-vent-tag[data-vtag="lost"] { background: rgba(46, 170, 150, 0.16); color: #1f7a6b; }
+.bs-vent-tag[data-vtag="rant"] { background: var(--danger-soft); color: var(--danger); }
+.bs-vent-tag[data-vtag="thanks"] { background: rgba(225, 100, 165, 0.16); color: #b03a74; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="happy"] { color: #ffe066; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="sad"] { color: #a9b6e8; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="tired"] { color: #c3a8f5; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="lost"] { color: #7fd3c4; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="thanks"] { color: #f5a8cb; }
+/* 追加心情标签：平静 / 充实 / 期待 / 孤独 / 无聊 / 崩溃 */
+.bs-vent-tag[data-vtag="calm"] { background: rgba(56, 189, 248, 0.16); color: #0b7ea3; }
+.bs-vent-tag[data-vtag="fulfilled"] { background: rgba(132, 204, 22, 0.18); color: #4d7c0f; }
+.bs-vent-tag[data-vtag="hope"] { background: rgba(244, 114, 182, 0.16); color: #be185d; }
+.bs-vent-tag[data-vtag="lonely"] { background: rgba(100, 116, 139, 0.16); color: #475569; }
+.bs-vent-tag[data-vtag="bored"] { background: rgba(161, 161, 170, 0.18); color: #52525b; }
+.bs-vent-tag[data-vtag="broken"] { background: rgba(239, 68, 68, 0.16); color: #b91c1c; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="calm"] { color: #7dd3fc; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="fulfilled"] { color: #bef264; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="hope"] { color: #f9a8d4; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="lonely"] { color: #cbd5e1; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="bored"] { color: #d4d4d8; }
+[data-theme="dark"] .bs-vent-tag[data-vtag="broken"] { color: #fca5a5; }
 .bs-vent-time {
   margin-left: auto;
   white-space: nowrap;

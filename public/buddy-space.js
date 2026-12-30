@@ -58,8 +58,12 @@
     '高等数学': 'math', '四六级': 'english', '数据结构': 'code',
     '自习打卡': 'desk', '日常记录': 'daily'
   };
-  var VENT_TAGS = ['焦虑', '求助', '打气', '日常'];
-  var VENT_TAG_CLASS = { '焦虑': 'anxious', '求助': 'help', '打气': 'cheer', '日常': 'daily' };
+  var VENT_TAGS = ['焦虑', '求助', '打气', '日常', '开心', '难过', '疲惫', '迷茫', '吐槽', '感谢', '平静', '充实', '期待', '孤独', '无聊', '崩溃'];
+  var VENT_TAG_CLASS = {
+    '焦虑': 'anxious', '求助': 'help', '打气': 'cheer', '日常': 'daily',
+    '开心': 'happy', '难过': 'sad', '疲惫': 'tired', '迷茫': 'lost', '吐槽': 'rant', '感谢': 'thanks',
+    '平静': 'calm', '充实': 'fulfilled', '期待': 'hope', '孤独': 'lonely', '无聊': 'bored', '崩溃': 'broken'
+  };
   var VENT_MAX = 140;
   var POST_TITLE_MAX = 60;
   var COMMENT_MAX = 80;
