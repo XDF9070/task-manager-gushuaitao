@@ -1435,7 +1435,14 @@ app.post('/api/pomodoro', wrap(async (req, res) => {
 app.get('/api/pomodoro/stats', wrap(async (req, res) => {
   const caps = await detectCapabilities();
   if (!caps.tables.pomodoro_sessions) {
-    return res.json({ success: true, data: { today: 0, total: 0, minutesToday: 0, minutesTotal: 0, daily: [] }, degraded: true });
+    return res.json({
+      success: true,
+      data: {
+        today: 0, total: 0, minutesToday: 0, minutesTotal: 0,
+        daily: [], byTask: [], byHour: [], recent: []
+      },
+      degraded: true
+    });
   }
   const ctx = await ownerScope(req);
 
@@ -1446,7 +1453,7 @@ app.get('/api/pomodoro/stats', wrap(async (req, res) => {
 
   let q = supabase
     .from('pomodoro_sessions')
-    .select('mode, duration_min, finished_at')
+    .select('mode, duration_min, task_id, finished_at')
     .gte('finished_at', since.toISOString());
   q = scopeQuery(q, ctx, caps, 'pomodoro_sessions');
   const { data, error } = await q;
@@ -1457,21 +1464,87 @@ app.get('/api/pomodoro/stats', wrap(async (req, res) => {
   const rows = data || [];
   const focuses = rows.filter((r) => r.mode === 'focus');
   const pk = (iso) => dayKeyOf(iso);
+  const minutesOf = (r) => Number(r.duration_min) || 0;
+  // 与 dayKeyOf 共用同一固定时区偏移，保证小时分布和自然日统计口径一致
+  const hourKeyOf = (iso) => {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return -1;
+    return new Date(d.getTime() + TZ_OFFSET_MIN * 60000).getUTCHours();
+  };
+
+  // 按任务聚合：没绑定任务的归入 task_id = null
+  const taskGroups = new Map();
+  focuses.forEach((r) => {
+    const id = r.task_id == null ? null : r.task_id;
+    const key = id == null ? 'none' : String(id);
+    let g = taskGroups.get(key);
+    if (!g) { g = { taskId: id, minutes: 0, count: 0 }; taskGroups.set(key, g); }
+    g.minutes += minutesOf(r);
+    g.count += 1;
+  });
+
+  // 任务标题只在当前数据范围内查；已删除或无权查看的任务回落为中性文案
+  const titles = new Map();
+  const needIds = Array.from(taskGroups.values()).filter((g) => g.taskId != null).map((g) => g.taskId);
+  if (needIds.length) {
+    let tq = supabase.from('tasks').select('id, title').in('id', needIds);
+    tq = scopeQuery(tq, ctx, caps, 'tasks');
+    const { data: tdata, error: terror } = await tq;
+    if (!terror) (tdata || []).forEach((t) => titles.set(String(t.id), t.title || ''));
+  }
+  const taskTitleOf = (id) => {
+    if (id == null) return '未绑定任务';
+    const hit = titles.get(String(id));
+    if (hit !== undefined) return hit || ('任务 #' + id);
+    return '已删除任务 #' + id;
+  };
+
+  const totalMinutes = focuses.reduce((a, b) => a + minutesOf(b), 0);
+  const byTask = Array.from(taskGroups.values())
+    .map((g) => ({
+      taskId: g.taskId,
+      title: taskTitleOf(g.taskId),
+      minutes: g.minutes,
+      count: g.count,
+      share: totalMinutes > 0 ? Math.round((g.minutes / totalMinutes) * 100) : 0
+    }))
+    .sort((a, b) => (b.minutes - a.minutes) || (b.count - a.count));
+
+  const byHour = Array.from({ length: 24 }, (_, h) => ({ hour: h, minutes: 0, count: 0 }));
+  const dailyMap = new Map();
+  focuses.forEach((r) => {
+    const k = pk(r.finished_at);
+    const cur = dailyMap.get(k) || { date: k, count: 0, minutes: 0 };
+    cur.count += 1;
+    cur.minutes += minutesOf(r);
+    dailyMap.set(k, cur);
+    const h = hourKeyOf(r.finished_at);
+    if (h >= 0 && h < 24) { byHour[h].minutes += minutesOf(r); byHour[h].count += 1; }
+  });
+
+  const recent = focuses
+    .slice()
+    .sort((a, b) => String(b.finished_at || '').localeCompare(String(a.finished_at || '')))
+    .slice(0, 12)
+    .map((r) => ({
+      finishedAt: r.finished_at || null,
+      minutes: minutesOf(r),
+      taskId: r.task_id == null ? null : r.task_id,
+      taskTitle: taskTitleOf(r.task_id)
+    }));
 
   res.json({
     success: true,
     data: {
       today: focuses.filter((r) => pk(r.finished_at) === today).length,
       total: focuses.length,
-      minutesToday: focuses.filter((r) => pk(r.finished_at) === today).reduce((a, b) => a + (b.duration_min || 0), 0),
-      minutesTotal: focuses.reduce((a, b) => a + (b.duration_min || 0), 0),
-      daily: Array.from(
-        focuses.reduce((m, r) => {
-          const k = pk(r.finished_at);
-          m.set(k, (m.get(k) || 0) + 1);
-          return m;
-        }, new Map())
-      ).map(([date, count]) => ({ date, count }))
+      minutesToday: focuses.filter((r) => pk(r.finished_at) === today).reduce((a, b) => a + minutesOf(b), 0),
+      minutesTotal: totalMinutes,
+      daily: Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
+      byTask,
+      byHour,
+      recent,
+      days
     }
   });
 }));

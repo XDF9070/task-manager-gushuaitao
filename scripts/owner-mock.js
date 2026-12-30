@@ -363,6 +363,8 @@ function handleRest(req, res, table, params) {
           const row = Object.assign({}, item);
           if (!row.id && TABLES[table].includes('id')) row.id = nextId(table);
           if (!row.created_at && TABLES[table].includes('created_at')) row.created_at = now();
+          // 与真实库的列默认值保持一致：专注记录的完成时间默认 now()
+          if (table === 'pomodoro_sessions' && !row.finished_at) row.finished_at = now();
           const dup = checkUnique(table, row, null);
           if (dup) {
             return pgErr(res, 409, '23505', `duplicate key value violates unique constraint "${table}_${dup}_key"`);

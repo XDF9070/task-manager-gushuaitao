@@ -41,6 +41,7 @@
     pomShort: 'tm_pom_short',
     pomLong: 'tm_pom_long',
     pomState: 'tm_pom_state',
+    pomTask: 'tm_pom_task',
     taskMode: 'tm_task_mode',
     view: 'tm_view',
     albumFilter: 'tm_album_filter',
@@ -154,7 +155,9 @@
       remainMs: 25 * 60 * 1000, // 暂停中：剩余毫秒
       sessionId: null,
       completing: false,
-      ticks: 0
+      ticks: 0,
+      taskId: null,       // 本次专注绑定的任务（null = 自由专注）
+      taskTitle: ''
     },
     // 存储健康度（用于把“刷新即丢”从静默失败变成可诊断提示）
     pomStoreWarned: false,
@@ -305,6 +308,7 @@
       state.tasks = (json.data || []).map(normalizeTask);
       state.offline = false;
       localStorage.setItem(LS.cache, JSON.stringify(state.tasks));
+      syncPomTaskBinding();
       if (!silent) renderCurrentView();
     } catch (err) {
       // 断网时用本地缓存兜底显示，但明确告知
@@ -313,6 +317,7 @@
         try {
           state.tasks = JSON.parse(cache).map(normalizeTask);
           state.offline = true;
+          renderPomTask();
           if (!silent) renderCurrentView();
           toast('网络异常，当前显示本地缓存', 'warn');
           return;
@@ -2481,6 +2486,131 @@
   // ============================================================
   // 专注中心（番茄钟）
   // ============================================================
+  // ---------- 番茄钟绑定任务 ----------
+  function pomTaskStorageRead() {
+    try {
+      const raw = localStorage.getItem(LS.pomTask);
+      if (!raw) return null;
+      const o = JSON.parse(raw);
+      if (!o || o.id == null || o.id === '') return null;
+      return { id: o.id, title: String(o.title || '') };
+    } catch (_) { return null; }
+  }
+
+  function pomTaskStorageWrite(taskId, taskTitle) {
+    try {
+      if (taskId == null) localStorage.removeItem(LS.pomTask);
+      else localStorage.setItem(LS.pomTask, JSON.stringify({ id: taskId, title: taskTitle || '' }));
+    } catch (_) {}
+  }
+
+  function findTaskById(id) {
+    if (id == null) return null;
+    return state.tasks.find((t) => String(t.id) === String(id)) || null;
+  }
+
+  function pomTaskLabel(t) {
+    const today = todayStr();
+    let title = t.title || '未命名任务';
+    if (title.length > 24) title = title.slice(0, 24) + '…';
+    if (!(t.completed || t.status === 'done')) {
+      if (t.due_date && t.due_date < today) title += '（逾期 ' + t.due_date.slice(5) + '）';
+      else if (t.due_date === today) title += '（今天）';
+    }
+    return title;
+  }
+
+  function renderPomTask() {
+    const sel = $('#pomTaskSelect');
+    if (!sel) return;
+    const p = state.pom;
+    const cur = p.taskId == null ? '' : String(p.taskId);
+
+    const active = state.tasks.filter((t) => !(t.completed || t.status === 'done'));
+    const done = state.tasks.filter((t) => t.completed || t.status === 'done');
+    active.sort((a, b) => {
+      const ad = a.due_date || '9999-99-99';
+      const bd = b.due_date || '9999-99-99';
+      if (ad !== bd) return ad < bd ? -1 : 1;
+      return (PRI_RANK[a.priority] ?? 9) - (PRI_RANK[b.priority] ?? 9);
+    });
+    // 当前绑定任务若被挤到 60 条以外，提到首位，保证下拉能选中它
+    if (cur) {
+      const idx = active.findIndex((t) => String(t.id) === cur);
+      if (idx > 59) active.unshift(active.splice(idx, 1)[0]);
+    }
+    done.sort((a, b) => String(b.completed_at || '').localeCompare(String(a.completed_at || '')));
+    const doneShown = done.slice(0, 12);
+    const optHtml = (t) => `<option value="${esc(String(t.id))}">${esc(pomTaskLabel(t))}</option>`;
+
+    let html = '<option value="">不绑定任务（自由专注）</option>';
+    if (p.taskId != null && !findTaskById(p.taskId)) {
+      // 绑定任务已不在当前列表（删除 / 离线缓存过期）时保留展示，避免静默跳回自由专注
+      html += `<optgroup label="已绑定的任务"><option value="${esc(String(p.taskId))}">${esc(p.taskTitle || ('任务 #' + p.taskId))}</option></optgroup>`;
+    }
+    if (active.length) {
+      html += `<optgroup label="进行中的任务（${active.length}）">${active.slice(0, 60).map(optHtml).join('')}</optgroup>`;
+    }
+    if (doneShown.length) {
+      html += `<optgroup label="已完成的任务（最近 ${doneShown.length} 个）">${doneShown.map(optHtml).join('')}</optgroup>`;
+    }
+    sel.innerHTML = html;
+    sel.value = cur;
+    if (sel.value !== cur) sel.value = '';
+    sel.disabled = !!p.running;
+
+    const hint = $('#pomTaskHint');
+    if (hint) {
+      if (p.running && p.taskId != null) {
+        hint.textContent = '正在专注：' + (p.taskTitle || ('任务 #' + p.taskId)) + '（计时中不可切换）';
+      } else if (p.taskId != null) {
+        const acc = ((state.pomStats && state.pomStats.byTask) || [])
+          .find((g) => g.taskId != null && String(g.taskId) === String(p.taskId));
+        hint.textContent = '本次专注将计入「' + (p.taskTitle || ('任务 #' + p.taskId)) + '」' +
+          (acc && acc.minutes ? ' · 近 30 天已累计 ' + acc.minutes + ' 分钟' : '');
+      } else {
+        hint.textContent = '选择任务后，完成的专注时长会累计到该任务名下';
+      }
+      hint.classList.toggle('is-bound', p.taskId != null);
+    }
+  }
+
+  function syncPomTaskBinding() {
+    const p = state.pom;
+    if (p.taskId != null) {
+      const t = findTaskById(p.taskId);
+      if (t) {
+        p.taskTitle = t.title || p.taskTitle;
+        pomTaskStorageWrite(p.taskId, p.taskTitle);
+      } else if (!p.running && !state.offline) {
+        // 任务被删除且当前没有进行中的计时：解绑，避免完成时服务端 404 丢掉整条专注记录
+        p.taskId = null;
+        p.taskTitle = '';
+        pomTaskStorageWrite(null, '');
+      }
+    }
+    renderPomTask();
+  }
+
+  function onPomTaskSelectChange() {
+    const p = state.pom;
+    const sel = $('#pomTaskSelect');
+    if (!sel) return;
+    if (p.running) { renderPomTask(); return; }
+    const raw = sel.value;
+    if (!raw) {
+      p.taskId = null;
+      p.taskTitle = '';
+    } else {
+      const t = findTaskById(raw);
+      p.taskId = t ? t.id : (Number(raw) || raw);
+      p.taskTitle = t ? (t.title || '') : (p.taskTitle || ('任务 #' + raw));
+    }
+    pomTaskStorageWrite(p.taskId, p.taskTitle);
+    if (p.sessionId) pomSave();
+    renderPomTask();
+  }
+
   function pomDurations() {
     // 读时长设置也可能被存储限制波及，失败就用默认值，绝不抛错打断启动
     const num = (key, def) => {
@@ -2606,6 +2736,8 @@
       remainMs: remainMs,
       totalMs: (p.totalSeconds || 0) * 1000,
       sessionId: p.sessionId || null,
+      taskId: p.taskId == null ? null : p.taskId,
+      taskTitle: p.taskTitle || '',
       savedAt: Date.now()
     }));
     if (!ok) { state.pomStoreDead = true; pomNotifyStorageBroken(); }
@@ -2655,8 +2787,10 @@
     updatePomDisplay();
 
     const mode = p.mode;
-    const minutes = Math.round(p.totalSeconds / 60);
+    const minutes = Math.max(1, Math.round(p.totalSeconds / 60));
     const sid = p.sessionId;
+    const boundTaskId = p.taskId;
+    const boundTitle = p.taskTitle;
 
     // 同一 sessionId 只允许写一条专注记录（刷新/多标签页也不会重复累计）
     let alreadyLogged = false;
@@ -2670,8 +2804,10 @@
     pomClearSaved();
 
     if (mode === 'focus') {
-      if (!alreadyLogged) logPomodoro(minutes);
-      toast(`专注 ${minutes} 分钟完成，休息一下吧 ☕`);
+      if (!alreadyLogged) logPomodoro(minutes, boundTaskId);
+      toast(boundTaskId != null
+        ? `「${boundTitle || ('任务 #' + boundTaskId)}」专注 ${minutes} 分钟完成，休息一下吧 ☕`
+        : `专注 ${minutes} 分钟完成，休息一下吧 ☕`);
       setPomMode('short');
     } else {
       toast('休息结束，继续加油 💪');
@@ -2692,6 +2828,7 @@
     pomClearSaved();
     $$('.pom-mode').forEach((b) => b.classList.toggle('active', b.dataset.pmode === mode));
     updatePomDisplay();
+    renderPomTask();
   }
 
   function startPomTimer() {
@@ -2701,6 +2838,14 @@
     if (!p.remainMs || p.remainMs <= 0) p.remainMs = p.totalSeconds * 1000;
     if (!p.sessionId) p.sessionId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+    // 绑定的任务若在开始前被删除：解绑并提示，避免完成后记录被服务端拒绝
+    if (p.taskId != null && !findTaskById(p.taskId) && !state.offline) {
+      p.taskId = null;
+      p.taskTitle = '';
+      pomTaskStorageWrite(null, '');
+      toast('原绑定任务已不存在，本次改为自由专注', 'warn');
+    }
+
     p.endsAt = Date.now() + p.remainMs;
     p.running = true;
     p.ticks = 0;
@@ -2708,6 +2853,7 @@
     pomStartInterval();
     pomSave();
     updatePomDisplay();
+    renderPomTask();
   }
 
   function pausePomTimer() {
@@ -2719,6 +2865,7 @@
     p.seconds = Math.ceil(p.remainMs / 1000);
     pomSave();
     updatePomDisplay();
+    renderPomTask();
   }
 
   function stopPomTimer() {
@@ -2739,6 +2886,7 @@
     p.sessionId = null;
     pomClearSaved();
     updatePomDisplay();
+    renderPomTask();
   }
 
   /* 启动时恢复上次未结束的计时 */
@@ -2746,6 +2894,10 @@
     const p = state.pom;
     const d = pomDurations();
     pomProbeStorage();
+
+    // 先读上次选择的任务（未开始计时也会记住），存档里有 taskId 时再以存档为准
+    const savedTask = pomTaskStorageRead();
+    if (savedTask) { p.taskId = savedTask.id; p.taskTitle = savedTask.title; }
 
     // 结构不合法/被截断的存档要丢掉，否则会一直被当成“没有存档”静默回落到满时长
     let saved = null;
@@ -2769,6 +2921,7 @@
       if (state.pomStorageCleared) pomNotifyStorageBroken();
       else if (raw) toast('计时存档已损坏，已重置为默认时长', 'warn');
       updatePomDisplay();
+      renderPomTask();
       return;
     }
 
@@ -2776,6 +2929,15 @@
     p.mode = saved.mode;
     p.totalSeconds = Math.max(1, Math.round(totalMs / 1000));
     p.sessionId = saved.sessionId || null;
+    if (Object.prototype.hasOwnProperty.call(saved, 'taskId')) {
+      if (saved.taskId == null) {
+        p.taskId = null;
+        p.taskTitle = '';
+      } else {
+        p.taskId = saved.taskId;
+        p.taskTitle = saved.taskTitle || (findTaskById(saved.taskId) || {}).title || '';
+      }
+    }
     $$('.pom-mode').forEach((b) => b.classList.toggle('active', b.dataset.pmode === p.mode));
 
     const endsAt = Number(saved.endsAt);
@@ -2815,20 +2977,23 @@
     }
 
     updatePomDisplay();
+    renderPomTask();
     if (state.pomStorageCleared) pomNotifyStorageBroken();
   }
 
-  async function logPomodoro(minutes) {
+  async function logPomodoro(minutes, taskId) {
     try {
       await postJSON(API.pomodoro, {
         duration: minutes,
-        type: state.pom.mode,
-        taskId: state.detailTaskId || null
+        type: 'focus',
+        taskId: taskId != null ? Number(taskId) : null
       });
       await loadPomodoroStats();
     } catch (err) {
       if (err.code === 'NO_POMODORO_TABLE') {
         toast('专注记录未保存：数据库需执行 V3 迁移', 'warn');
+      } else if (err.status === 404 || err.code === 'NOT_FOUND') {
+        toast('绑定任务已不存在，专注记录未保存（请重新选择任务）', 'warn');
       } else {
         toast('专注记录保存失败：' + err.message, 'err');
       }
@@ -2848,18 +3013,136 @@
       : ((state.meta.features && state.meta.features.pomodoro === false)
         ? '未启用云端记录（需执行 V3 迁移）' : '已同步到数据库');
 
+    renderPomWeekChart(s);
+    renderPomHourChart(s);
+    renderPomTaskRank(s);
+    renderPomHistory(s);
+    renderPomTask();
+  }
+
+  /* 近 7 天每日专注分钟（按天汇总，缺失的天补 0） */
+  function renderPomWeekChart(s) {
+    const box = $('#pomWeekChart');
+    if (!box) return;
+    const sub = $('#pomWeekSub');
+    const map = new Map((s.daily || []).map((d) => [d.date, d]));
+    const days = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date();
+      d.setDate(d.getDate() - i);
+      const key = dayStr(d);
+      const hit = map.get(key) || {};
+      days.push({
+        key,
+        label: `${d.getMonth() + 1}/${d.getDate()}`,
+        minutes: Number(hit.minutes) || 0,
+        count: Number(hit.count) || 0,
+        isToday: i === 0
+      });
+    }
+    const total = days.reduce((a, b) => a + b.minutes, 0);
+    if (sub) sub.textContent = total > 0 ? `合计 ${total} 分钟` : '近 7 天';
+    if (total <= 0) {
+      box.innerHTML = '<p class="pom-empty">近 7 天还没有完成的专注，开始第一个番茄钟吧</p>';
+      return;
+    }
+    const max = Math.max(...days.map((d) => d.minutes), 1);
+    box.innerHTML = days.map((d) => {
+      const h = d.minutes > 0 ? Math.max(8, Math.round((d.minutes / max) * 100)) : 0;
+      return `<div class="pom-bar-col${d.isToday ? ' is-today' : ''}" title="${d.label}：${d.minutes} 分钟 · ${d.count} 次">
+        <span class="pom-bar-val">${d.minutes > 0 ? d.minutes : ''}</span>
+        <div class="pom-bar-track"><div class="pom-bar${d.minutes > 0 ? '' : ' is-zero'}" style="height:${d.minutes > 0 ? h + '%' : '2px'}"></div></div>
+        <span class="pom-bar-label">${d.isToday ? '今天' : d.label}</span>
+      </div>`;
+    }).join('');
+  }
+
+  /* 24 小时专注分布：用固定时区偏移统计，和自然日口径一致 */
+  function renderPomHourChart(s) {
+    const box = $('#pomHourChart');
+    if (!box) return;
+    const sub = $('#pomHourSub');
+    const arr = Array.isArray(s.byHour) && s.byHour.length === 24
+      ? s.byHour
+      : Array.from({ length: 24 }, (_, h) => ({ hour: h, minutes: 0, count: 0 }));
+    const total = arr.reduce((a, b) => a + (Number(b.minutes) || 0), 0);
+    const peak = arr.reduce((best, cur) => ((Number(cur.minutes) || 0) > (Number(best.minutes) || 0) ? cur : best), arr[0]);
+    if (sub) {
+      sub.textContent = total > 0 && peak && peak.minutes > 0
+        ? `最常在 ${pad(peak.hour)}:00–${pad((peak.hour + 1) % 24)}:00 专注`
+        : '近 30 天';
+    }
+    if (total <= 0) {
+      box.innerHTML = '<p class="pom-empty">还没有专注记录，完成后会自动统计常专注时段</p>';
+      return;
+    }
+    const max = Math.max(...arr.map((h) => Number(h.minutes) || 0), 1);
+    const bars = arr.map((h) => {
+      const m = Number(h.minutes) || 0;
+      const pct = m > 0 ? Math.max(8, Math.round((m / max) * 100)) : 0;
+      const tip = `${pad(h.hour)}:00–${pad((h.hour + 1) % 24)}:00：${m} 分钟 · ${h.count || 0} 次`;
+      return `<div class="pom-hour-col" title="${tip}"><div class="pom-hour-bar${m > 0 ? '' : ' is-zero'}" style="height:${m > 0 ? pct + '%' : '3px'}"></div></div>`;
+    }).join('');
+    box.innerHTML = `<div class="pom-hours">${bars}</div>
+      <div class="pom-hour-axis"><span>0 时</span><span>6 时</span><span>12 时</span><span>18 时</span><span>23 时</span></div>`;
+  }
+
+  /* 每个任务的专注时长排行（含未绑定任务的汇总） */
+  function renderPomTaskRank(s) {
+    const box = $('#pomTaskRank');
+    if (!box) return;
+    const sub = $('#pomTaskRankSub');
+    const list = Array.isArray(s.byTask) ? s.byTask : [];
+    const total = Number(s.minutesTotal) || list.reduce((a, b) => a + (Number(b.minutes) || 0), 0);
+    if (sub) sub.textContent = total > 0 ? `近 ${s.days || 30} 天 · 共 ${total} 分钟` : `近 ${s.days || 30} 天`;
+    if (!list.length || total <= 0) {
+      box.innerHTML = '<p class="pom-empty">还没有专注记录。在计时器下方选一个任务，完成一次专注后这里会显示每个任务的时长占比</p>';
+      return;
+    }
+    const top = list.slice(0, 8);
+    const max = Math.max(...top.map((g) => Number(g.minutes) || 0), 1);
+    const rest = list.slice(8);
+    const restMin = rest.reduce((a, b) => a + (Number(b.minutes) || 0), 0);
+    box.innerHTML = top.map((g) => {
+      const mins = Number(g.minutes) || 0;
+      const pct = Math.max(4, Math.round((mins / max) * 100));
+      const unbound = g.taskId == null;
+      return `<div class="pom-rank-row${unbound ? ' is-unbound' : ''}">
+        <div class="pom-rank-head">
+          <span class="pom-rank-name" title="${esc(g.title || '')}">${esc(g.title || '未绑定任务')}</span>
+          <span class="pom-rank-val">${mins} 分钟 · ${g.count || 0} 次 · ${g.share || 0}%</span>
+        </div>
+        <div class="pom-rank-track"><div class="pom-rank-fill" style="width:${pct}%"></div></div>
+      </div>`;
+    }).join('') + (rest.length
+      ? `<p class="pom-rank-more">其余 ${rest.length} 个任务合计 ${restMin} 分钟</p>` : '');
+  }
+
+  /* 最近完成的专注记录（带绑定任务名） */
+  function renderPomHistory(s) {
     const list = $('#pomHistory');
     if (!list) return;
-    const daily = (s.daily || []).slice().sort((a, b) => b.date.localeCompare(a.date)).slice(0, 10);
-    list.innerHTML = daily.length
-      ? daily.map((d) => `
-          <li class="pom-history-item">
-            <span class="ph-dot"></span>
-            <span class="ph-mode">${fmtDate(d.date)}</span>
-            <span class="ph-min">专注 ${d.count} 次</span>
-            <span class="ph-time">${d.date === todayStr() ? '今天' : ''}</span>
-          </li>`).join('')
-      : '<li class="pom-history-item" style="color:var(--text-3)">还没有专注记录，完成一次专注后会自动保存</li>';
+    const recent = Array.isArray(s.recent) ? s.recent : [];
+    if (!recent.length) {
+      list.innerHTML = '<li class="pom-history-item" style="color:var(--text-3)">还没有专注记录，完成一次专注后会自动保存</li>';
+      return;
+    }
+    const today = todayStr();
+    const yKey = (() => { const d = new Date(); d.setDate(d.getDate() - 1); return dayStr(d); })();
+    list.innerHTML = recent.map((r) => {
+      const d = new Date(r.finishedAt);
+      const ok = !isNaN(d.getTime());
+      const key = ok ? dayStr(d) : '';
+      const hm = ok ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : '';
+      const dateLabel = key === today ? '今天' : (key === yKey ? '昨天' : (ok ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : ''));
+      const name = r.taskId == null ? '自由专注' : (r.taskTitle || '任务');
+      return `<li class="pom-history-item">
+        <span class="ph-dot"></span>
+        <span class="ph-mode">${dateLabel} ${hm}</span>
+        <span class="ph-min" title="${esc(name)}">${esc(name)}</span>
+        <span class="ph-time">${Number(r.minutes) || 0} 分钟</span>
+      </li>`;
+    }).join('');
   }
 
   // ============================================================
@@ -4110,6 +4393,7 @@
     $$('.pom-mode').forEach((b) => b.addEventListener('click', () => setPomMode(b.dataset.pmode)));
     $('#pomStart')?.addEventListener('click', startPomTimer);
     $('#pomReset')?.addEventListener('click', resetPomTimer);
+    $('#pomTaskSelect')?.addEventListener('change', onPomTaskSelectChange);
     $('#pomSettings')?.addEventListener('click', () => setView('settings'));
 
     // 分类管理

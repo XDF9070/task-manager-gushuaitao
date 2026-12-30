@@ -4785,3 +4785,215 @@ body::before {
   .topbar-search { display: none; }
   .topbar-actions { margin-left: auto; }
 }
+
+/* ============================================================
+   番茄钟 · 绑定专注任务 + 专注时长分布（第 3 步新增）
+   ------------------------------------------------------------
+   左侧：计时卡 + 任务专注排行；右侧：近 7 天柱状图、24 小时时段分布、最近专注记录
+   仅作用于专注中心内部，不改动其它视图
+   ============================================================ */
+.pomodoro-container {
+  display: grid;
+  grid-template-columns: minmax(0, 420px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  justify-content: stretch;
+  max-width: 1120px;
+  margin: 0 auto;
+}
+.pomodoro-main,
+.pomodoro-side {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.pomodoro-card { max-width: none; width: 100%; }
+.pomodoro-controls { margin-bottom: 16px; }
+.pom-dist-card { flex: 1 1 auto; }
+
+/* ---------- 绑定任务 ---------- */
+.pom-task-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 340px;
+  margin: 0 auto 18px;
+  text-align: left;
+}
+.pom-task-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.pom-task-label .icon { width: 13px; height: 13px; }
+.pom-task-select {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+.pom-task-select:disabled { opacity: 0.72; cursor: not-allowed; }
+.pom-task-hint {
+  margin: 0;
+  min-height: 17px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+.pom-task-hint.is-bound { color: var(--primary); }
+
+/* ---------- 近 7 天专注时长 ---------- */
+.pom-bars {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  height: 150px;
+  padding-top: 4px;
+}
+.pom-bar-col {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.pom-bar-val {
+  height: 14px;
+  line-height: 14px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.pom-bar-track {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.pom-bar {
+  width: min(28px, 72%);
+  border-radius: 6px 6px 2px 2px;
+  background: var(--gradient);
+  transition: height 0.3s ease;
+}
+.pom-bar.is-zero { background: var(--border); border-radius: 2px; }
+.pom-bar-label { font-size: 10.5px; color: var(--text-3); white-space: nowrap; }
+.pom-bar-col.is-today .pom-bar-label { color: var(--primary); font-weight: 700; }
+.pom-bar-col.is-today .pom-bar-val { color: var(--text); font-weight: 600; }
+
+/* ---------- 24 小时时段分布 ---------- */
+.pom-hours-wrap { padding-top: 2px; }
+.pom-hours {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 104px;
+}
+.pom-hour-col {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+}
+.pom-hour-bar {
+  width: 100%;
+  border-radius: 3px 3px 1px 1px;
+  background: var(--primary);
+  opacity: 0.85;
+  transition: height 0.3s ease;
+}
+.pom-hour-bar.is-zero { background: var(--border); opacity: 1; border-radius: 1px; }
+.pom-hour-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+/* ---------- 任务专注排行 ---------- */
+.pom-rank { display: flex; flex-direction: column; gap: 12px; }
+.pom-rank-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 5px;
+}
+.pom-rank-name {
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pom-rank-val {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.pom-rank-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.pom-rank-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--gradient);
+  transition: width 0.35s ease;
+}
+.pom-rank-row.is-unbound .pom-rank-fill { background: var(--text-3); opacity: 0.5; }
+.pom-rank-row.is-unbound .pom-rank-name { color: var(--text-2); font-weight: 500; }
+.pom-rank-more { margin: 2px 0 0; font-size: 11.5px; color: var(--text-3); }
+.pom-empty {
+  margin: 0;
+  padding: 22px 8px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-3);
+}
+
+/* ---------- 最近专注记录：任务名占主列并省略 ---------- */
+.pom-history-item .ph-mode { white-space: nowrap; }
+.pom-history-item .ph-min {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pom-history-item .ph-time {
+  flex-shrink: 0;
+  margin-left: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 1180px) {
+  .pomodoro-container { grid-template-columns: minmax(0, 1fr); max-width: 720px; }
+}
+@media (max-width: 768px) {
+  .pomodoro-container { gap: 14px; }
+  .pomodoro-main, .pomodoro-side { gap: 14px; }
+  .pom-task-box { max-width: 100%; }
+  .pom-bars { gap: 5px; height: 132px; }
+  .pom-hours { gap: 2px; height: 88px; }
+  .pom-rank-head { flex-wrap: wrap; row-gap: 2px; }
+  .pom-rank-val { margin-left: auto; }
+}

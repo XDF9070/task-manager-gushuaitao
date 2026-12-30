@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#f4f6fb">
 <title>任务助手 V3.0</title>
 <link rel="icon" type="image/png" href="/task-icon.png">
-<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="styles.css?v=20261230-pom">
 <link rel="stylesheet" href="fitness.css">
 <link rel="stylesheet" href="buddy-space.css?v=20261230-realdata">
 </head>
@@ -480,37 +480,72 @@
     <!-- ========== 专注中心 ========== -->
     <section class="view" id="viewPomodoro" hidden>
       <div class="pomodoro-container">
-        <div class="card pomodoro-card">
-          <div class="pomodoro-modes">
-            <button class="pom-mode active" data-pmode="focus">专注</button>
-            <button class="pom-mode" data-pmode="short">短休息</button>
-            <button class="pom-mode" data-pmode="long">长休息</button>
+        <div class="pomodoro-main">
+          <div class="card pomodoro-card">
+            <div class="pomodoro-modes">
+              <button class="pom-mode active" data-pmode="focus">专注</button>
+              <button class="pom-mode" data-pmode="short">短休息</button>
+              <button class="pom-mode" data-pmode="long">长休息</button>
+            </div>
+            <div class="pomodoro-circle">
+              <svg class="pom-ring-svg" viewBox="0 0 260 260">
+                <circle cx="130" cy="130" r="118" class="pom-track"/>
+                <circle cx="130" cy="130" r="118" class="pom-progress" id="pomProgress"/>
+              </svg>
+              <div class="pomodoro-time"><b id="pomTime">25:00</b></div>
+            </div>
+            <div class="pomodoro-controls">
+              <button class="pom-btn" id="pomReset" aria-label="重置"><svg class="icon"><use href="#i-reset"/></svg></button>
+              <button class="pom-btn pom-btn-main" id="pomStart" aria-label="开始"><svg class="icon"><use href="#i-play"/></svg></button>
+              <button class="pom-btn" id="pomSettings" aria-label="设置"><svg class="icon"><use href="#i-settings"/></svg></button>
+            </div>
+            <div class="pom-task-box">
+              <label class="pom-task-label" for="pomTaskSelect"><svg class="icon"><use href="#i-target"/></svg><span>绑定专注任务</span></label>
+              <select class="select pom-task-select" id="pomTaskSelect" aria-label="选择本次专注要绑定的任务">
+                <option value="">不绑定任务（自由专注）</option>
+              </select>
+              <p class="pom-task-hint" id="pomTaskHint">选择任务后，完成的专注时长会累计到该任务名下</p>
+            </div>
+            <div class="pomodoro-stats">
+              <div class="pom-stat"><span class="pom-stat-label">今日专注</span><b id="pomTodayCount">0</b></div>
+              <div class="pom-stat"><span class="pom-stat-label">累计专注</span><b id="pomTotalCount">0</b></div>
+              <div class="pom-stat"><span class="pom-stat-label">今日分钟</span><b id="pomMinutesToday">0</b></div>
+            </div>
           </div>
-          <div class="pomodoro-circle">
-            <svg class="pom-ring-svg" viewBox="0 0 260 260">
-              <circle cx="130" cy="130" r="118" class="pom-track"/>
-              <circle cx="130" cy="130" r="118" class="pom-progress" id="pomProgress"/>
-            </svg>
-            <div class="pomodoro-time"><b id="pomTime">25:00</b></div>
-          </div>
-          <div class="pomodoro-controls">
-            <button class="pom-btn" id="pomReset" aria-label="重置"><svg class="icon"><use href="#i-reset"/></svg></button>
-            <button class="pom-btn pom-btn-main" id="pomStart" aria-label="开始"><svg class="icon"><use href="#i-play"/></svg></button>
-            <button class="pom-btn" id="pomSettings" aria-label="设置"><svg class="icon"><use href="#i-settings"/></svg></button>
-          </div>
-          <div class="pomodoro-stats">
-            <div class="pom-stat"><span class="pom-stat-label">今日专注</span><b id="pomTodayCount">0</b></div>
-            <div class="pom-stat"><span class="pom-stat-label">累计专注</span><b id="pomTotalCount">0</b></div>
-            <div class="pom-stat"><span class="pom-stat-label">今日分钟</span><b id="pomMinutesToday">0</b></div>
+
+          <div class="card pom-dist-card">
+            <div class="card-head">
+              <h3>任务专注排行</h3>
+              <span class="card-sub" id="pomTaskRankSub">近 30 天</span>
+            </div>
+            <div class="pom-rank" id="pomTaskRank"></div>
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h3>最近专注记录</h3>
-            <span class="card-sub" id="pomSyncHint"></span>
+        <div class="pomodoro-side">
+          <div class="card">
+            <div class="card-head">
+              <h3>近 7 天专注时长</h3>
+              <span class="card-sub" id="pomWeekSub"></span>
+            </div>
+            <div class="pom-bars" id="pomWeekChart"></div>
           </div>
-          <ul class="pom-history" id="pomHistory"></ul>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>专注时段分布</h3>
+              <span class="card-sub" id="pomHourSub">近 30 天</span>
+            </div>
+            <div class="pom-hours-wrap" id="pomHourChart"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>最近专注记录</h3>
+              <span class="card-sub" id="pomSyncHint"></span>
+            </div>
+            <ul class="pom-history" id="pomHistory"></ul>
+          </div>
         </div>
       </div>
     </section>
@@ -1092,6 +1127,6 @@
   <script src="vendor/supabase.js"></script>
   <script src="buddy-space.js?v=20261230-realdata"></script>
   <script src="/auth-ui.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?v=20261230-pom"></script>
 </body>
 </html>
